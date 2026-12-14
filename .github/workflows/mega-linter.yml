@@ -1,3 +1,4 @@
+---
 # MegaLinter: repo-wide linting for everything CI does not already cover
 # (ADR-0007). Rust linting stays in the host-checks job, which is stricter;
 # this job covers scripts, workflows, docs, and config.
@@ -14,7 +15,7 @@
 
 name: MegaLinter
 
-on:
+"on":
   pull_request:
     branches: [main]
 

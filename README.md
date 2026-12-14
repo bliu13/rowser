@@ -35,7 +35,7 @@ checks (`cargo-deny`), and repo-wide linting (MegaLinter).
 ## Crate Structure
 
 | Crate                  | Role                                                                   |
-| ---------------------- | ---------------------------------------------------------------------- |
+|------------------------|------------------------------------------------------------------------|
 | `browser-protocol`     | Typed IPC contract. Everything crossing a process boundary lives here. |
 | `browser-config`       | Declared feature table: keys, defaults, risk tiers, UI rows.           |
 | `browser-platform`     | OS-specific capabilities behind one trait; per-OS modules.             |
@@ -43,7 +43,7 @@ checks (`cargo-deny`), and repo-wide linting (MegaLinter).
 | `browser-sandbox`      | Containment status and hostile-input validation.                       |
 | `browser-engine-servo` | Servo adapter (currently a stub; see below).                           |
 | `shell-iced`           | Presentation and input forwarding. Holds no secrets or policy.         |
-| `rowser`               | Thin binary entry point; composing the crates above.                   |
+| `browser-entry`        | Thin binary entry point; composing the crates above.                   |
 
 Detailed crate boundaries and dependency rules are documented in
 [`docs/reference/crates.md`](docs/reference/crates.md).

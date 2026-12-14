@@ -8,16 +8,16 @@ saying so is what keeps security work honest.
 
 1. **User data** — browsing history, cookies, credentials, form contents.
 2. **User identity and actions** — permissions (camera, geolocation, ...)
-   are granted per tab by the user, never by content.
+    are granted per tab by the user, never by content.
 3. **System integrity** — the host OS and its processes must not be
-   reachable from rendered web content.
+    reachable from rendered web content.
 4. **Availability of the browser UI** — a crashed tab must not take the
-   whole session down.
+    whole session down.
 
 ## Adversaries (who we defend against)
 
 | Adversary                                      | Capability                                             | Our response                                                                                                                                                                                                   |
-| :--------------------------------------------- | :----------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|:-----------------------------------------------|:-------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **Remote web content** (malicious page/script) | Runs arbitrary JS/Wasm in the engine                   | Engine (Servo) memory safety + hostile-input validation on every inbound event + process isolation (split mode) + kernel sandboxing once enforced                                                              |
 | **Compromised content process**                | Full control of engine code                            | Broker treats all content as hostile: unknown-view rejection, bounds/size limits, permission grants only via broker, kernel sandbox confines the blast radius                                                  |
 | **Compromised broker/shell**                   | UI code execution                                      | Out of scope for containment (we defend _from_ it structurally: policy lives in small audited crates, shell holds no secrets)                                                                                  |

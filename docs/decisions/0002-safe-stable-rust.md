@@ -12,16 +12,16 @@ mechanisms rather than hand-rolled memory safety.
 ## Decision
 
 1. **Stable toolchain only** (currently 1.100.1, edition 2024). No
-   `#![feature(...)]` gates anywhere in the workspace. PGO is done with
-   stable-supported `-Cprofile-generate`/`-Cprofile-use`
-   (`scripts/pgo-build.sh`), proving the optimization story does not
-   require nightly.
+    `#![feature(...)]` gates anywhere in the workspace. PGO is done with
+    stable-supported `-Cprofile-generate`/`-Cprofile-use`
+    (`scripts/pgo-build.sh`), proving the optimization story does not
+    require nightly.
 2. **`unsafe_code = "forbid"`** as a workspace lint, making any `unsafe`
-   block or `unsafe fn` a compile error. This is mechanical, not
-   conventional.
+    block or `unsafe fn` a compile error. This is mechanical, not
+    conventional.
 3. **Unsafe-adjacent work is quarantined by design:** all FFI, GC rooting,
-   and engine integration lives in `browser-engine-servo` (Servo's own
-   boundary), never in broker, shell, or policy crates.
+    and engine integration lives in `browser-engine-servo` (Servo's own
+    boundary), never in broker, shell, or policy crates.
 
 ## Consequences
 

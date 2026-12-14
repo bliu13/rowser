@@ -9,23 +9,23 @@ agents — without a display, and without growing a second, unvetted control
 channel beside the security architecture. Three forces shape the answer:
 
 1. **One contract already exists.** ADR-0001/0005 established
-   `browser-protocol` as the single typed seam between shell, broker, and
-   engine; `headless_smoke` already drives the full stack through injected
-   channels. A second control surface (a bespoke RPC layer, or an
-   LLM-specific API) would be a new hostile-input boundary with no
-   validation story.
+    `browser-protocol` as the single typed seam between shell, broker, and
+    engine; `headless_smoke` already drives the full stack through injected
+    channels. A second control surface (a bespoke RPC layer, or an
+    LLM-specific API) would be a new hostile-input boundary with no
+    validation story.
 2. **The engine already ships a WebDriver server.** Servo's vendored tree
-   includes `webdriver_server` and servoshell-side embedder glue
-   (`ports/servoshell/webdriver.rs`, the `webdriver` protocol handler),
-   and Servo runs WPT against it. Standard WebDriver tooling therefore
-   works against rowser once the adapter exists — the ecosystem's
-   test harnesses (including the ones LLM agents already speak) need no
-   rowser-specific invention.
+    includes `webdriver_server` and servoshell-side embedder glue
+    (`ports/servoshell/webdriver.rs`, the `webdriver` protocol handler),
+    and Servo runs WPT against it. Standard WebDriver tooling therefore
+    works against rowser once the adapter exists — the ecosystem's
+    test harnesses (including the ones LLM agents already speak) need no
+    rowser-specific invention.
 3. **Automation is privileged, not neutral.** A driver that can navigate,
-   read page state, inject input, and screenshot effectively *is* the user.
-   It must inherit the permission broker, never bypass it, and never run
-   unattended against a logged-in profile without an explicit, visible
-   toggle.
+    read page state, inject input, and screenshot effectively *is* the user.
+    It must inherit the permission broker, never bypass it, and never run
+    unattended against a logged-in profile without an explicit, visible
+    toggle.
 
 ## Decision
 

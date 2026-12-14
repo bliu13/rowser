@@ -1,8 +1,11 @@
 //! Minimal shell: wires browser-core state to the engine adapter.
 //!
 //! Pure presentation + input forwarding. It never holds secrets or policy;
-//! permission decisions are brokered through browser-core. A full Iced frontend
-//! replaces this crate without touching core or engine.
+//! permission decisions are brokered through browser-core. The iced frontend
+//! (`ui`) renders on top of this crate without touching core or engine.
+
+pub mod theme;
+pub mod ui;
 
 use browser_config::{FeatureConfig, FeatureRow};
 use browser_core::BrowserState;
@@ -58,6 +61,23 @@ impl Shell {
       to_engine,
       from_engine,
     }
+  }
+
+  /// Read-only tab lookup, for shells that render tab state.
+  pub fn tab(&self, id: browser_protocol::ViewId) -> Option<&browser_core::Tab> {
+    self.state.tab(id)
+  }
+
+  /// (id, url) pairs for every open tab, ordered by id (creation order).
+  pub fn tab_urls(&self) -> Vec<(browser_protocol::ViewId, String)> {
+    let mut tabs: Vec<_> = self
+      .state
+      .tab_ids()
+      .copied()
+      .filter_map(|id| self.state.tab(id).map(|tab| (id, tab.url.clone())))
+      .collect();
+    tabs.sort_by_key(|(id, _)| *id);
+    tabs
   }
 
   /// Settings-UI data: every declared feature with its effective value.
@@ -125,6 +145,12 @@ impl Shell {
     id
   }
 
+  /// Close a tab and notify the engine so it can tear down the view.
+  pub fn close_tab(&mut self, id: browser_protocol::ViewId) {
+    self.state.close_tab(id);
+    let _ = self.to_engine.send(Command::CloseView { id });
+  }
+
   /// Drain events ready this tick; a real shell composites on vsync instead.
   pub fn pump_events(&mut self) {
     while let Ok(ev) = self.from_engine.try_recv() {
@@ -143,9 +169,58 @@ impl Shell {
             tab.title = title;
           }
         }
+        browser_protocol::Event::PermissionRequested { id, permission } => {
+          // Validation already ensured the view is known. Content can only
+          // *request* (ADR-0006); the user decides. An unbrokered session
+          // records the grant directly — notify content over the same seam
+          // so it observes the grant without a prompt.
+          if self.state.request_permission(id, permission)
+            && !self
+              .state
+              .config()
+              .is_enabled(browser_config::keys::BROKERED_PERMISSIONS)
+          {
+            let _ = self.to_engine.send(Command::GrantPermission { id, permission });
+          }
+        }
         _ => {}
       }
     }
+  }
+
+  /// Permissions requested for a tab but not yet decided, in arrival
+  /// order. The UI renders the user prompt from this.
+  pub fn pending_permissions(&self, id: browser_protocol::ViewId) -> Vec<browser_protocol::Permission> {
+    self.state.pending_permissions(id).copied().collect()
+  }
+
+  /// Whether a tab holds a permission grant (the broker's record, not a
+  /// pending request).
+  pub fn has_permission(&self, id: browser_protocol::ViewId, permission: &browser_protocol::Permission) -> bool {
+    self.state.has_permission(id, permission)
+  }
+
+  /// The user decided a pending permission request: record the outcome in
+  /// the broker and notify content over the same seam — a grant as
+  /// `GrantPermission`, a denial as `RevokePermission` so content can
+  /// observe the outcome (the capability was never held). Returns `false`
+  /// for a stale decision (nothing pending), which changes nothing.
+  pub fn decide_permission(
+    &mut self,
+    id: browser_protocol::ViewId,
+    permission: browser_protocol::Permission,
+    allow: bool,
+  ) -> bool {
+    if !self.state.resolve_permission(id, permission, allow) {
+      return false;
+    }
+    let command = if allow {
+      Command::GrantPermission { id, permission }
+    } else {
+      Command::RevokePermission { id, permission }
+    };
+    let _ = self.to_engine.send(command);
+    true
   }
 }
 
@@ -372,11 +447,117 @@ mod tests {
     }
   }
 
+  /// Closing a tab forgets it in the broker and tells the engine to tear
+  /// the view down over the same channel.
+  #[test]
+  fn close_tab_forwards_close_view_command() {
+    let (mut shell, from_shell) = shell_with_events(vec![]);
+    let id = shell.open_tab("https://target.example");
+    shell.close_tab(id);
+    assert!(shell.state.tab(id).is_none());
+    // First the CreateView from open_tab, then the CloseView from close_tab.
+    let _create = from_shell.recv().expect("create command");
+    match from_shell.recv().expect("close command") {
+      Command::CloseView { id: closed } => assert_eq!(closed, id),
+      other => panic!("unexpected command: {other:?}"),
+    }
+  }
+
+  /// The tab-id set is checked at pump time, so a tab closed before the
+  /// pump drops events that were already in flight for it.
+  #[test]
+  fn events_for_tabs_closed_before_pump_are_dropped() {
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::UrlChanged {
+      id: 0,
+      url: "https://moved.example".into(),
+    }]);
+    shell.close_tab(0);
+    shell.pump_events();
+    assert!(shell.state.tab(0).is_none());
+  }
+
   #[test]
   fn default_matches_new() {
     let a = Shell::default();
     let b = Shell::new();
     assert_eq!(a.spawn_mode(), b.spawn_mode());
     assert_eq!(a.feature_rows().len(), b.feature_rows().len());
+  }
+
+  /// A permission request from content waits for the user; deciding
+  /// "allow" records the grant and notifies content over the same seam
+  /// (ADR-0006: the user decides, the driver/content never self-grants).
+  #[test]
+  fn permission_decision_is_recorded_and_notified() {
+    let (mut shell, from_shell) = shell_with_events(vec![browser_protocol::Event::PermissionRequested {
+      id: 0,
+      permission: browser_protocol::Permission::Camera,
+    }]);
+    shell.pump_events();
+    assert_eq!(shell.pending_permissions(0), vec![browser_protocol::Permission::Camera]);
+    assert!(!shell.has_permission(0, &browser_protocol::Permission::Camera));
+
+    assert!(shell.decide_permission(0, browser_protocol::Permission::Camera, true));
+    assert!(shell.pending_permissions(0).is_empty());
+    assert!(shell.has_permission(0, &browser_protocol::Permission::Camera));
+    match from_shell.recv().expect("grant command") {
+      Command::GrantPermission { id, permission } => {
+        assert_eq!(id, 0);
+        assert_eq!(permission, browser_protocol::Permission::Camera);
+      }
+      other => panic!("unexpected command: {other:?}"),
+    }
+  }
+
+  /// A denial is notified as `RevokePermission` so content can observe the
+  /// outcome; nothing is recorded as granted.
+  #[test]
+  fn permission_denial_notifies_without_granting() {
+    let (mut shell, from_shell) = shell_with_events(vec![browser_protocol::Event::PermissionRequested {
+      id: 0,
+      permission: browser_protocol::Permission::Microphone,
+    }]);
+    shell.pump_events();
+    assert!(shell.decide_permission(0, browser_protocol::Permission::Microphone, false));
+    assert!(shell.pending_permissions(0).is_empty());
+    assert!(!shell.has_permission(0, &browser_protocol::Permission::Microphone));
+    match from_shell.recv().expect("revoke command") {
+      Command::RevokePermission { id, permission } => {
+        assert_eq!(id, 0);
+        assert_eq!(permission, browser_protocol::Permission::Microphone);
+      }
+      other => panic!("unexpected command: {other:?}"),
+    }
+  }
+
+  /// A decision for something not pending is stale: it changes nothing and
+  /// sends nothing over the wire.
+  #[test]
+  fn stale_permission_decisions_are_refused() {
+    let (mut shell, from_shell) = shell_with_events(vec![]);
+    assert!(!shell.decide_permission(0, browser_protocol::Permission::Camera, true));
+    assert!(!shell.decide_permission(0, browser_protocol::Permission::Camera, false));
+    assert!(from_shell.try_recv().is_err());
+  }
+
+  /// With brokering off (the declared downgrade), a request is granted
+  /// directly at pump time and notified without a prompt.
+  #[test]
+  fn unbrokered_permission_requests_grant_and_notify_immediately() {
+    let (mut shell, from_shell) = shell_with_events(vec![browser_protocol::Event::PermissionRequested {
+      id: 0,
+      permission: browser_protocol::Permission::Geolocation,
+    }]);
+    shell.set_feature(browser_config::keys::BROKERED_PERMISSIONS, false);
+    shell.pump_events();
+    assert!(shell.has_permission(0, &browser_protocol::Permission::Geolocation));
+    assert!(shell.pending_permissions(0).is_empty());
+    match from_shell.recv().expect("grant command") {
+      Command::GrantPermission { id, permission } => {
+        assert_eq!(id, 0);
+        assert_eq!(permission, browser_protocol::Permission::Geolocation);
+      }
+      other => panic!("unexpected command: {other:?}"),
+    }
   }
 }

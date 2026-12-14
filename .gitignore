@@ -8,11 +8,12 @@ target/
 
 # rust-analyzer scratch files
 /librust_out.rmeta
+/rust_out
 
 # OS cruft
 .DS_Store
 Thumbs.db
 
-# Private agent planning notes (kept in-repo for agent discoverability,
+# Private agent notes (kept in-repo for agent discoverability,
 # never committed)
-/.agents/roadmap.md
+/.agents/

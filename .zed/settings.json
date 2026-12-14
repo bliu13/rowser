@@ -1,19 +1,13 @@
 {
-  // rust-analyzer runs clippy on save, matching the workspace standard
-  // (cargo clippy --workspace --all-targets must stay warning-free).
-  // check.command is a rust-analyzer option and belongs under
-  // initialization_options — not as a top-level Zed setting.
-  // --workspace and --all-targets are passed by default; clippy is run
-  // via checkOnSave's command override.
   "lsp": {
     "rust-analyzer": {
       "initialization_options": {
         "check": {
-          "command": "clippy",
-        },
-      },
-    },
+          "command": "clippy"
+        }
+      }
+    }
   },
   "format_on_save": "on",
-  "tab_size": 2,
+  "tab_size": 2
 }

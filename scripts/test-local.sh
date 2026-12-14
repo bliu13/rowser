@@ -23,8 +23,8 @@ echo "== clippy (must stay warning-free, matching CI) =="
 cargo clippy --workspace --all-targets -- -D warnings -D clippy::incompatible_msrv
 
 if [[ "${1:-}" == "cov" ]]; then
-    echo "== coverage =="
-    cargo llvm-cov --workspace --summary-only
+  echo "== coverage =="
+  cargo llvm-cov --workspace --summary-only
 fi
 
 echo "local checks passed (host arch only; CI covers the full matrix)"

@@ -13,34 +13,34 @@ for the index (Diátaxis map + ADR list). Architecture rationale lives in
 ## Hard rules
 
 1. **Stable Rust only.** No nightly, no `#![feature(...)]`. Toolchain is
-   pinned in `rust-toolchain.toml`; edition 2024.
+    pinned in `rust-toolchain.toml`; edition 2024.
 2. **No `unsafe`.** `unsafe_code = "forbid"` in the workspace lints makes it
-   a compile error.
+    a compile error.
 3. **Clippy must stay warning-free** (`cargo clippy --workspace --all-targets`).
 4. **Never use `usize`/`isize` across a wire or in persisted data.** Use
-   fixed-width types. `browser-protocol/tests/wire_format.rs` pins this.
+    fixed-width types. `browser-protocol/tests/wire_format.rs` pins this.
 5. **Never claim a security capability that is not enforced.** Platform
-   modules report `None` until truly driven; the system fails closed.
+    modules report `None` until truly driven; the system fails closed.
 6. **No git commits or branches** unless the user explicitly asks.
 
 ## Layout
 
 ```text
 .agents/roadmap.md          # private planning notes (gitignored; read for upcoming work, never commit changes to it)
-scripts/check-targets.sh    # cross-target build check (14 targets x 7 library crates; OpenBSD and x86_64 macOS deliberately absent — see notes in the script)
+scripts/check-targets.sh    # cross-target build check (12 targets x 7 library crates; RISC-V is one RVA23 row covering the RVA22 baseline; OpenBSD and x86_64 macOS deliberately absent — see notes in the script)
 scripts/pgo-build.sh        # stable PGO flow
 scripts/test-local.sh       # host-arch test + fmt + clippy loop
 .mega-linter.yml            # MegaLinter scope (ADR-0007): scripts/workflows/docs/config only
 .cspell.json                # project spelling dictionary for cspell
 crates/
   browser-protocol/         # typed IPC contract (leaf crate)
-  browser-config/           # feature table + resolved config
+  browser-config/           # feature table + resolved config + keys module + theme preference
   browser-platform/         # os/<name>.rs + arch/ behind the Platform trait
   browser-core/             # tabs, permission broker
   browser-sandbox/          # hostile-input validation, status reporting
   browser-engine-servo/     # Servo adapter (stub; all future FFI lives here)
-  shell-iced/               # presentation only; validates inbound events
-  rowser/                   # thin binary
+  shell-iced/               # presentation only; validates inbound events; design tokens in src/theme.rs
+  browser-entry/            # thin binary entry point
 docs/                       # Diátaxis + C4 mermaid
 LICENSE                     # MPL-2.0 (same as Servo)
 ```
@@ -57,9 +57,13 @@ back; every inbound event passes `browser-sandbox` validation.
   `browser_config::FEATURES` (key/label/description/tier/default).
   Enforcement reads `is_enabled(key)`; the UI renders `rows()`. Cargo
   features are for optional dependencies only.
+- **The display name is declared once**, in `browser_config::BROWSER_NAME`.
+  To rename the browser, change that constant and follow the rename map in
+  its doc comment (binary name, env-var prefixes, CI/docs references).
 - **Dependencies**: minimal and popular; trimmed feature sets; test-only
   crates go in `[dev-dependencies]`. `cargo deny check` (config: `deny.toml`)
-  enforces advisories, licenses, and sources; CI runs it on every push.
+  enforces advisories, licenses, and sources; CI runs it when
+  dependency-related files change.
 - **License: MPL-2.0**, matching Servo. All crate manifests carry
   `license = "MPL-2.0"`; the full text is in `LICENSE`.
 - **New public behavior needs tests**, including edge cases and both
@@ -123,6 +127,11 @@ Portability is CI's job (`.github/workflows/ci.yml`): the target matrix plus
 `cargo-deny`. The code must stay portable at all times — never add cfg-gated
 hacks that only work on one OS/arch. For a manual full sweep (slow):
 `./scripts/check-targets.sh`.
+
+CI is change-gated (ADR-0007): a workflow-level `paths` filter skips runs
+for docs-only churn, and a `changes` job inside `ci.yml` skips individual
+jobs when nothing relevant changed (fail-open: when in doubt, everything
+runs). MegaLinter and the labeler are deliberately not path-filtered.
 
 Repo-wide linting (shell scripts, workflows, docs, config) runs as MegaLinter
 on PRs (`.github/workflows/mega-linter.yml`, scope in `.mega-linter.yml`,

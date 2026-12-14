@@ -1,16 +1,38 @@
+---
 # CI (ADR-0007). Fast feedback on host arch; full portability matrix +
 # supply-chain checks. Concurrency: one run per branch/PR, cancel-in-progress.
 # Caching: Swatinem/rust-cache for incremental builds.
+#
+# Change-based triggering (ADR-0007): every job below consumes Rust-side
+# files only, so the run is gated twice — a workflow-level `paths` filter
+# skips the whole run when nothing relevant changed, and the `changes`
+# job then decides per job which files actually moved.
 #
 # Every `uses:` is pinned to an immutable commit SHA with the version as
 # a trailing comment (ADR-0007). The comment is load-bearing for Dependabot.
 
 name: CI
 
-on:
+"on":
   push:
     branches: [main]
+    # Coarse gate: skip the entire run when nothing below changed. The
+    # list is a deliberate superset of the `changes` job's patterns (e.g.
+    # `**.toml` also admits lychee.toml, which no job consumes); that job
+    # makes the per-job decision. Keep the two in sync.
+    paths:
+      - "**.rs"
+      - "**.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci.yml"
   pull_request:
+    # The same patterns must be repeated per event; GitHub does not share
+    # one filter across events.
+    paths:
+      - "**.rs"
+      - "**.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci.yml"
 
 permissions: {}
 
@@ -33,9 +55,118 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Fast gate: tests + clippy + coverage on the development architecture.
+  # Fine-grained gate: classify the changed files and decide which jobs
+  # below have anything to do. Reads the actual file list (GitHub's PR
+  # file list, or a git diff for pushes); the workflow-level `paths`
+  # filter is only the coarse pre-filter.
+  #
+  # Two inputs:
+  #   rust         — sources, manifests, lockfile, toolchain/format/lint
+  #                  configs, and this workflow itself: what host-checks,
+  #                  coverage, and cross-targets consume.
+  #   supply_chain — manifests, lockfile, deny.toml, and this workflow
+  #                  itself: what the cargo-deny job consumes.
+  #
+  # The classifier fails open: when the change list cannot be computed
+  # (new branch, force-push that dropped the `before` SHA, API error),
+  # every job runs. Skipping work is an optimization; a check is never
+  # skipped by accident.
+  #
+  # Note on required checks: a job skipped by `if:` (or a run skipped by
+  # the `paths` filter) does not satisfy a branch-protection requirement —
+  # the check stays pending/skipped and blocks merges. No protection is
+  # configured today; if it is added, require this job (or a dedicated
+  # gate), not the gated ones.
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # gh api reads the PR's file list (renames included).
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.classify.outputs.rust }}
+      supply_chain: ${{ steps.classify.outputs.supply_chain }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Read-only job: don't persist the token in the checkout's git
+          # config, so nothing run by later steps can reuse it.
+          persist-credentials: false
+          # The push path diffs two SHAs from the event payload; full
+          # history keeps both reachable (the repo is tiny).
+          fetch-depth: 0
+
+      - name: Classify changes
+        id: classify
+        env:
+          # Passed through env rather than interpolated into the script:
+          # template expansions inside `run:` blocks are a code-injection
+          # vector; env values are not (same reasoning as release.yml).
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Fail-open defaults: only a successfully computed change list
+          # can turn a job off.
+          rust=true
+          supply_chain=true
+          changed=""
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            # GitHub's own file list for the PR — the same source its
+            # path filters use. Renames yield both the new and the old
+            # path, so a manifest renamed away still counts as changed.
+            if changed=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)'); then
+              rust=false
+              supply_chain=false
+            fi
+          elif git cat-file -e "${BEFORE}^{commit}" 2>/dev/null &&
+            git cat-file -e "${AFTER}^{commit}" 2>/dev/null; then
+            # --no-renames so a renamed-away manifest still appears as a
+            # deletion of its old path.
+            if changed=$(git diff --name-only --no-renames "${BEFORE}" "${AFTER}"); then
+              rust=false
+              supply_chain=false
+            fi
+          fi
+          while IFS= read -r file; do
+            case "${file}" in
+              *.rs)
+                rust=true
+                ;;
+              */Cargo.toml|Cargo.toml|Cargo.lock)
+                rust=true
+                supply_chain=true
+                ;;
+              */rust-toolchain.toml|rust-toolchain.toml|rustfmt.toml|clippy.toml)
+                rust=true
+                ;;
+              deny.toml)
+                supply_chain=true
+                ;;
+              .github/workflows/ci.yml)
+                rust=true
+                supply_chain=true
+                ;;
+            esac
+          done <<< "${changed}"
+          echo "rust=${rust}" >> "$GITHUB_OUTPUT"
+          echo "supply_chain=${supply_chain}" >> "$GITHUB_OUTPUT"
+          echo "Classification: rust=${rust} supply_chain=${supply_chain}"
+
+  # Fast gate: tests + fmt + clippy on the development architecture.
+  # Coverage runs in its own job below: it needs a full instrumented
+  # rebuild, and keeping it out of this job means the fast gate is not
+  # serialized behind that recompile.
   host-checks:
     name: Host checks (x86-64)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     # Bound a hung job: GitHub's default is 360 minutes, and a stuck step
     # would burn runner minutes until then. Nothing here legitimately
@@ -66,16 +197,9 @@ jobs:
       # the wait below blocks until all three finish. fmt compiles nothing;
       # test and clippy share the target directory, so Cargo's build lock
       # serializes their compile phases and clippy's check phase overlaps
-      # test execution instead. Coverage stays sequential: it instruments
-      # the build and must not race the others.
-      #
-      # A failed check makes the wait fail. The wait is continue-on-error
-      # only so coverage and its artifact upload below still run; the
-      # Enforce step converts the failure back into a hard job failure so
-      # the gate stays strict.
+      # test execution instead. A failed check fails the wait, which fails
+      # the job: the gate stays strict.
       - name: Checks
-        id: checks
-        continue-on-error: true
         run: |
           cargo test --workspace --locked &
           tests=$!
@@ -89,6 +213,39 @@ jobs:
           wait "$fmt" || rc=1
           wait "$clippy" || rc=1
           exit "$rc"
+
+  # Coverage: the instrumented build and its report. Split out of
+  # host-checks so the fast gate is not serialized behind a full
+  # instrumented rebuild: coverage instruments every crate, so it cannot
+  # reuse the plain test/clippy artifacts, and it runs in parallel with
+  # the checks instead of after them.
+  coverage:
+    name: Coverage (x86-64)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Read-only job: don't persist the token in the checkout's git
+          # config, so nothing run by later steps can reuse it.
+          persist-credentials: false
+
+      # `toolchain` is required: the action defaults to the pinned @rev,
+      # and a SHA pin selects no toolchain, so omitting it fails the step.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      # Distinct cache key: this job builds with coverage instrumentation,
+      # so its artifacts differ from host-checks'. Separate keys keep the
+      # two jobs from racing to save the same cache entry.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: coverage
 
       # Note: the report is the JSON export, not raw LCOV. JSON carries the
       # same per-file data as the text summary but stays machine-readable, so
@@ -111,8 +268,6 @@ jobs:
           # is exactly the name cargo dispatches `cargo llvm-cov` to.
           echo "$PWD" >> "$GITHUB_PATH"
 
-      # Coverage instruments the build, so it cannot reuse the plain
-      # test/clippy artifacts; it is the one step that recompiles.
       - name: Coverage
         run: |
           cargo llvm-cov --version
@@ -179,12 +334,6 @@ jobs:
           PY
           fi
 
-      # The Checks step is continue-on-error so the report steps above always
-      # run; this converts any check failure back into a hard job failure.
-      - name: Enforce check results
-        if: steps.checks.outcome == 'failure'
-        run: exit 1
-
   # Portability matrix: every crate must compile for every supported target.
   # Library crates only — linking a cross binary needs a cross-linker and
   # target libc most runners lack; the Rust front end is what catches
@@ -197,6 +346,8 @@ jobs:
   # sandbox primitive. A green Windows cell means "builds", never "confined".
   cross-targets:
     name: Cross targets (${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -205,29 +356,33 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux (glibc + musl)
+          # Linux (glibc + musl). RISC-V is checked once, as the RVA23
+          # profile target (vector + the RVA22 profile extensions): it is
+          # the forward-looking superset, so one build covers both the
+          # baseline and the future profile. The RVA22-specific target
+          # (`riscv64gc-*`) is deliberately not duplicated here.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: riscv64gc-unknown-linux-gnu
           - os: ubuntu-latest
             target: riscv64a23-unknown-linux-gnu
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
-          - os: ubuntu-latest
-            target: riscv64gc-unknown-linux-musl
-          # BSDs
+          # BSDs. NetBSD is covered by its x86-64 row only: the aarch64
+          # port shares the same source tree and our crates have no BSD-
+          # specific code paths to distinguish.
           - os: ubuntu-latest
             target: x86_64-unknown-freebsd
           - os: ubuntu-latest
             target: aarch64-unknown-freebsd
           - os: ubuntu-latest
             target: x86_64-unknown-netbsd
-          # Redox
+          # Redox. x86-64 only: the capability model is OS-wide, not
+          # per-ISA, and x86-64 is the only Redox target with a real user
+          # base today.
           - os: ubuntu-latest
             target: x86_64-unknown-redox
           # macOS (Apple Silicon only: Intel Macs are end-of-life hardware,
@@ -260,7 +415,7 @@ jobs:
         run: |
           failed=0
           for crate in browser-protocol browser-config browser-platform \
-                       browser-core browser-sandbox browser-engine-servo shell-iced; do
+                        browser-core browser-sandbox browser-engine-servo shell-iced; do
             if ! cargo build --release --locked --target "${{ matrix.target }}" -p "$crate"; then
               echo "FAIL $crate (${{ matrix.target }})"
               failed=1
@@ -271,12 +426,18 @@ jobs:
   # Supply-chain: cargo-deny checks licenses, bans, advisories, sources.
   supply-chain:
     name: Supply chain (cargo-deny)
+    needs: changes
+    if: needs.changes.outputs.supply_chain == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Read-only job: don't persist the token in the checkout's git
+          # config, so nothing run by later steps can reuse it.
+          persist-credentials: false
 
       # cargo-deny reads the manifest graph and never compiles our code, so no
       # Rust toolchain is installed here.

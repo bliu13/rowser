@@ -1,6 +1,7 @@
+# Copilot instructions
+
 <!-- Copilot reads this file automatically. The full agent guidance lives in
-     AGENTS.md at the workspace root; this pointer keeps the two from
-     drifting. -->
+  AGENTS.md at the workspace root; this pointer keeps the two from drifting. -->
 
 See [`AGENTS.md`](../AGENTS.md) for the full guidance: hard rules (stable
 Rust only, no `unsafe`, clippy warning-free, fixed-width wire types),

@@ -10,19 +10,19 @@ state with the broker. Three candidates were considered for the transport
 layer between shell, broker, and engine:
 
 1. **Async runtime (tokio/async-std).** Multiplexes many mostly-idle I/O tasks
-   onto few threads. A browser's worker count is small (UI, content,
-   compositor); its hot paths are CPU- and GPU-bound, not connection-bound.
-   The runtime would add an executor, `Send`/`'static` bounds, and `block_on`
-   hazards while solving a problem we do not have. Servo itself does not use
-   tokio for its core threading model.
+    onto few threads. A browser's worker count is small (UI, content,
+    compositor); its hot paths are CPU- and GPU-bound, not connection-bound.
+    The runtime would add an executor, `Send`/`'static` bounds, and `block_on`
+    hazards while solving a problem we do not have. Servo itself does not use
+    tokio for its core threading model.
 2. **Virtual threads / cooperative green threads.** Same mismatch: they win
-   at millions of blocked tasks, not a handful of heavy workers. Not a Rust
-   primitive either; adopting one would mean a new dependency and a new
-   scheduling model to audit.
+    at millions of blocked tasks, not a handful of heavy workers. Not a Rust
+    primitive either; adopting one would mean a new dependency and a new
+    scheduling model to audit.
 3. **OS threads + typed channels.** One thread per concern (shell, engine
-   worker, later compositor), communicating only through `browser-protocol`
-   messages. Boring, reviewable, and already expressible on stable Rust with
-   zero dependencies.
+    worker, later compositor), communicating only through `browser-protocol`
+    messages. Boring, reviewable, and already expressible on stable Rust with
+    zero dependencies.
 
 ## Decision
 

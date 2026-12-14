@@ -1,3 +1,4 @@
+---
 name: Platform / portability issue
 description: rowser misbehaves or fails to build on a specific OS or architecture
 labels: [portability]
@@ -18,15 +19,13 @@ body:
       options:
         - Linux x86-64 (glibc)
         - Linux ARM64 (glibc)
-        - Linux RISC-V (glibc)
+        - Linux RISC-V (RVA23 profile)
         - Linux x86-64 (musl)
         - Linux ARM64 (musl)
-        - Linux RISC-V (musl)
         - FreeBSD x86-64
         - FreeBSD ARM64
         - NetBSD x86-64
         - Redox x86-64
-        - macOS x86-64
         - macOS ARM64
         - Windows x86-64 (MSVC)
         - Windows ARM64 (MSVC)

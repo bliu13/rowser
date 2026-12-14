@@ -8,16 +8,16 @@ members = [
   "crates/browser-sandbox",
   "crates/browser-engine-servo",
   "crates/shell-iced",
-  "crates/rowser",
+  "crates/browser-entry",
 ]
 
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
-rust-version = "1.85"
+rust-version = "1.88"
 
 # MSRV policy (ADR-0008):
-#   - `rust-version = "1.85"` is the minimum that compiles the workspace.
+#   - `rust-version = "1.88"` is the minimum that compiles the workspace.
 #   - Local development pins a newer stable (rust-toolchain.toml) for PGO and
 #     the latest features; that's separate from the supported floor.
 #   - Dependabot updates Cargo.lock on PRs; CI must pass `--locked` so it
@@ -26,9 +26,9 @@ rust-version = "1.85"
 #     if the new floor becomes the development target).
 #   - Enforced: `cargo clippy --workspace -- -D clippy::incompatible_msrv`
 #     catches uses of std/sync APIs that broke after our floor.
-#   - Rationale for staying at 1.85 (edition 2024 floor): older compilers
-#     lack edition 2024, and 1.85 is the lowest that builds without nightly.
-#     Moving the floor up is a deliberate decision, not an accident.
+#   - Rationale: the floor tracks the newest MSRV among dependencies we rely
+#     on (iced 0.14 requires 1.88). Moving it up is a deliberate decision, not
+#     an accident; edition 2024 still requires nothing above 1.85.
 
 [workspace.dependencies]
 # `derive` only: this workspace serializes plain data (enums/structs of String,

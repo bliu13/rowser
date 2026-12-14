@@ -9,7 +9,7 @@ GitHub UI and recorded in the root `README.md` so it is not lost.
 ## Issue templates
 
 | File                  | Purpose                                                                                          |
-| --------------------- | ------------------------------------------------------------------------------------------------ |
+|-----------------------|--------------------------------------------------------------------------------------------------|
 | `config.yml`          | Keeps blank issues enabled and routes security reports and questions to the right channel.       |
 | `bug_report.yml`      | Reproducible bug reports: expected vs. actual behavior, steps, version, platform.                |
 | `feature_request.yml` | Problem-first feature requests, with a scope check against the ADRs.                             |

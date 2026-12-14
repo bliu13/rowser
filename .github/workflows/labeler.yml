@@ -1,10 +1,11 @@
+---
 # PR labeling (ADR-0007). Path-based rules live in .github/labeler.yml.
 # Runs on plain `pull_request` (not `pull_request_target`) so fork PRs never
 # get write permissions.
 
 name: Labeler
 
-on:
+"on":
   pull_request:
 
 # One run per PR; cancel old runs when new commits land.

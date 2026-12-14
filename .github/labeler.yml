@@ -1,3 +1,4 @@
+---
 # Path-based labeling configuration for actions/labeler.
 # Docs: https://github.com/actions/labeler
 
@@ -42,6 +43,11 @@ config:
   - changed-files:
       - any-glob-to-any-file:
           - "crates/browser-config/**"
+
+entry:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-entry/**"
 
 ci:
   - changed-files:

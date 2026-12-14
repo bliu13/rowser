@@ -25,8 +25,8 @@ PROFILE_DIR="${PGO_PROFILE_DIR:-$PWD/target/pgo}"
 WORKLOAD="${PGO_WORKLOAD:-}"
 
 if [[ "${1:-}" == "clean" ]]; then
-    rm -rf "$PROFILE_DIR" target/pgo-instrumented
-    echo "cleared previous profile"
+  rm -rf "$PROFILE_DIR" target/pgo-instrumented
+  echo "cleared previous profile"
 fi
 
 mkdir -p "$PROFILE_DIR/raw"
@@ -35,37 +35,37 @@ mkdir -p "$PROFILE_DIR/raw"
 # A throwaway target dir keeps instrumented objects out of the normal build.
 echo "==> stage 1/3: instrumenting with profile-generate"
 RUSTFLAGS="-Cprofile-generate=$PROFILE_DIR/raw" \
-    cargo build --release --target-dir target/pgo-instrumented --workspace
+  cargo build --release --target-dir target/pgo-instrumented --workspace
 
 # --- 2. Train -----------------------------------------------------------------
 echo "==> stage 2/3: collecting profile"
 rm -f "$PROFILE_DIR/raw"/*.profraw
 
 if [[ -n "$WORKLOAD" ]]; then
-    echo "    running custom workload: $WORKLOAD"
-    "$WORKLOAD" || echo "    workload exited non-zero; keeping partial profile"
+  echo "    running custom workload: $WORKLOAD"
+  "$WORKLOAD" || echo "    workload exited non-zero; keeping partial profile"
 else
-    echo "    building and running test suite as training workload"
-    RUSTFLAGS="-Cprofile-generate=$PROFILE_DIR/raw" \
-        cargo test --release --no-run --target-dir target/pgo-instrumented
-    # `cargo test --no-run` places test executables under release/build/<crate>/
-    # <hash>/out/, not deps/, so search the whole tree rather than assuming.
-    for crate in browser-protocol browser-config browser-core \
-                 browser-sandbox browser-engine-servo shell-iced; do
-        found=0
-        while IFS= read -r bin; do
-            found=1
-            "$bin" --test-threads=1 >/dev/null 2>&1 || true
-        done < <(find target/pgo-instrumented -type f -perm -u+x \
-                   -name "${crate//-/_}-*" 2>/dev/null)
-        [[ "$found" -eq 1 ]] || echo "    warning: no test binary found for $crate" >&2
-    done
+  echo "    building and running test suite as training workload"
+  RUSTFLAGS="-Cprofile-generate=$PROFILE_DIR/raw" \
+    cargo test --release --no-run --target-dir target/pgo-instrumented
+  # `cargo test --no-run` places test executables under release/build/<crate>/
+  # <hash>/out/, not deps/, so search the whole tree rather than assuming.
+  for crate in browser-protocol browser-config browser-core \
+    browser-sandbox browser-engine-servo shell-iced; do
+    found=0
+    while IFS= read -r bin; do
+      found=1
+      "$bin" --test-threads=1 >/dev/null 2>&1 || true
+    done < <(find target/pgo-instrumented -type f -perm -u+x \
+      -name "${crate//-/_}-*" 2>/dev/null)
+    [[ "$found" -eq 1 ]] || echo "    warning: no test binary found for $crate" >&2
+  done
 fi
 
 raw_count=$(find "$PROFILE_DIR/raw" -name '*.profraw' 2>/dev/null | wc -l)
 if [[ "$raw_count" -eq 0 ]]; then
-    echo "    no .profraw produced; run with PGO_WORKLOAD set" >&2
-    exit 1
+  echo "    no .profraw produced; run with PGO_WORKLOAD set" >&2
+  exit 1
 fi
 echo "    collected $raw_count raw profile file(s)"
 
@@ -76,7 +76,7 @@ llvm-profdata merge -output="$PROFILE_DIR/merged.profdata" "$PROFILE_DIR/raw"/*.
 # The flag is passed through RUSTFLAGS only (never via --config, which would
 # also apply it to proc-macro and build-script units that carry no profile).
 RUSTFLAGS="-Cprofile-use=$PROFILE_DIR/merged.profdata" \
-    cargo build --release --workspace
+  cargo build --release --workspace
 
 echo
 echo "done. profile: $PROFILE_DIR/merged.profdata"

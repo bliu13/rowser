@@ -11,15 +11,15 @@ markdown docs, editor/tool config. Three gaps and two additions were on the
 table:
 
 1. **Non-Rust hygiene is unverified.** Shell scripts, workflows, and docs
-   can drift (broken YAML, unquoted variables, stale links) without anything
-   noticing. Hand-rolled per-language linters in CI is a maintenance tax we
-   do not want to pay alone.
+    can drift (broken YAML, unquoted variables, stale links) without anything
+    noticing. Hand-rolled per-language linters in CI is a maintenance tax we
+    do not want to pay alone.
 2. **PR triage is manual.** With no labels or automation, every PR needs a
-   human to categorize it, and dependency updates arrive ad hoc.
+    human to categorize it, and dependency updates arrive ad hoc.
 3. **Browser testing needs a decision, not just a tool.** ADR-0006 chose
-   WebDriver as the standard control protocol. The question this ADR answers
-   is what _harness_ drives it: roll our own shell-script E2E, or adopt an
-   industry tool.
+    WebDriver as the standard control protocol. The question this ADR answers
+    is what _harness_ drives it: roll our own shell-script E2E, or adopt an
+    industry tool.
 
 ## Decision
 
@@ -105,18 +105,44 @@ Decision: **no bespoke shell-script E2E.** When browser tests become
 legitimate (Servo adapter renders pages), the harness is an industry tool:
 
 1. **Rust side**: `cargo-nextest` for the unit/integration loop (process-per-
-   test isolation, JUnit/XML reporting, flaky-test retries) — the Rust
-   community's standard next step beyond `cargo test`.
+    test isolation, JUnit/XML reporting, flaky-test retries) — the Rust
+    community's standard next step beyond `cargo test`.
 2. **Browser side**: **Playwright (TypeScript)** driving rowser through the
-   WebDriver endpoint (ADR-0006). Playwright speaks WebDriver natively, gives
-   CI-grade tracing/screenshots, and is the tool LLM agents already use —
-   which is exactly the automation target. A hand-rolled script suite would
-   reinvent all of that badly.
+    WebDriver endpoint (ADR-0006). Playwright speaks WebDriver natively, gives
+    CI-grade tracing/screenshots, and is the tool LLM agents already use —
+    which is exactly the automation target. A hand-rolled script suite would
+    reinvent all of that badly.
 3. **Boundary**: the E2E suite lives in a top-level `tests/e2e/` directory
-   (Node/TypeScript, Playwright config) — test tooling, not a shipped
-   dependency; `deny.toml` and the MPL-2.0 crate policy are unaffected. The
-   suite runs in CI only once the adapter renders; until then the headless
-   smoke test is the contract proof.
+    (Node/TypeScript, Playwright config) — test tooling, not a shipped
+    dependency; `deny.toml` and the MPL-2.0 crate policy are unaffected. The
+    suite runs in CI only once the adapter renders; until then the headless
+    smoke test is the contract proof.
+
+### Change-based CI triggering
+
+The CI workflow runs only when relevant changes land, at two levels:
+
+1. **Workflow-level `paths` filter** (repeated under `push` and
+    `pull_request` — GitHub does not share one filter across events): a coarse
+    superset (`**.rs`, `**.toml`, `Cargo.lock`, `ci.yml`). Docs- or
+    script-only commits never start a run.
+2. **A `changes` job** makes the per-job decision: it reads the actual file
+    list (GitHub's PR file list, or `git diff` between the push's before/after
+    SHAs) and classifies into `rust` (host-checks, coverage, cross-targets)
+    and `supply_chain` (cargo-deny) outputs. The classifier is **fail-open**:
+    when the list cannot be computed (new branch, force-push that dropped the
+    before SHA, API error), every job runs. Skipping work is an optimization;
+    a check is never skipped by accident.
+
+MegaLinter and the labeler are deliberately exempt: cspell lints the whole
+tree (including `.rs` files), and the labeler derives labels from changed
+paths, so path-filtering either would break them. The two path lists are
+redundant by design and must be kept in sync.
+
+One pitfall: a job skipped by `if:` (or a run skipped by the `paths` filter)
+does not satisfy a branch-protection requirement — the check stays pending
+and blocks merges. No protection is configured today; if it is added, require
+the `changes` job (or a dedicated gate), not the gated ones.
 
 ## Consequences
 
@@ -125,12 +151,14 @@ instead of hand-rolled jobs; PRs are labeled and dependencies updated
 automatically with review gates; action pins are immutable so a compromised or
 sloppily-retagged upstream cannot silently change what CI runs; browser
 testing has a credible, industry-standard path that doubles as the
-LLM-automation surface.
+LLM-automation surface. Docs-only churn no longer burns CI minutes.
 
 **Negative:** MegaLinter adds a Docker-based CI job (slower first run, image
 pull); the labeler/Dependabot bots add PR noise unless grouping/cooldown are
 tuned; the Playwright E2E suite introduces a Node toolchain into the repo
-(test-only). Two linters could overlap (markdownlint vs. prose style) — the
+(test-only); change-based triggering adds one small gating job to every
+run that does start, and its path list duplicates the workflow-level
+filter. Two linters could overlap (markdownlint vs. prose style) — the
 `.mega-linter.yml` scoping is the mitigation.
 
 ## Reconsideration triggers

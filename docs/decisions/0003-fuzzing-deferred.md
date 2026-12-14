@@ -14,10 +14,10 @@ ADR-0002 commits the workspace to stable-only.
 Defer fuzzing. When it lands:
 
 1. The harness targets the **deserialization + validation boundary**
-   (`browser-protocol` codecs feeding `browser-sandbox::validate_event`),
-   not individual parsers — that is where hostile input actually arrives.
+    (`browser-protocol` codecs feeding `browser-sandbox::validate_event`),
+    not individual parsers — that is where hostile input actually arrives.
 2. It runs as a **separate nightly-only job in CI**, never in the stable
-   build; the shipped code stays stable-only.
+    build; the shipped code stays stable-only.
 3. Seed corpus comes from the wire-format test vectors.
 
 ## Consequences

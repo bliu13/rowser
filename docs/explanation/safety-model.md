@@ -6,19 +6,19 @@ mechanism is mechanical rather than conventional.
 ## Three layers
 
 1. **Language level** — stable Rust, edition 2024, no `unsafe` anywhere.
-   Enforced by `[workspace.lints.rust] unsafe_code = "forbid"`, which makes
-   any `unsafe` block a compile error, not a warning. Nightly features are
-   banned by the same rule of engagement: if stable cannot express it, the
-   design is wrong, not the toolchain.
+    Enforced by `[workspace.lints.rust] unsafe_code = "forbid"`, which makes
+    any `unsafe` block a compile error, not a warning. Nightly features are
+    banned by the same rule of engagement: if stable cannot express it, the
+    design is wrong, not the toolchain.
 2. **Policy level** — the permission broker (`browser-core`) and hostile
-   input validation (`browser-sandbox`). Content can _request_; only the
-   broker records grants, and only for tabs it already knows about. Strict
-   validation rejects unknown views and absurd bounds; disabling it relaxes
-   size ceilings but never the unknown-view rejection.
+    input validation (`browser-sandbox`). Content can _request_; only the
+    broker records grants, and only for tabs it already knows about. Strict
+    validation rejects unknown views and absurd bounds; disabling it relaxes
+    size ceilings but never the unknown-view rejection.
 3. **Kernel level** — the platform layer reports which containment
-   primitive an OS actually offers (seccomp+namespaces, Capsicum,
-   pledge/unveil, Seatbelt, AppContainer) and fails closed when nothing can
-   be enforced. A module must never claim a sandbox it cannot drive.
+    primitive an OS actually offers (seccomp+namespaces, Capsicum,
+    pledge/unveil, Seatbelt, AppContainer) and fails closed when nothing can
+    be enforced. A module must never claim a sandbox it cannot drive.
 
 ## Why fail closed is the default
 

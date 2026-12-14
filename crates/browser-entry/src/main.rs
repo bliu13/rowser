@@ -1,8 +1,13 @@
-//! rowser entry point.
+//! Browser entry point.
 //!
 //! Deliberately thin: wiring lives in the crates, so this only composes them
 //! and keeps the LTO/PGO target small enough to audit.
+//!
+//! By default this launches the iced window. Set `ROWSER_HEADLESS=1` (or
+//! `--headless`) for the text startup report — used by CI smoke tests and
+//! for diagnosing sandbox status on headless machines.
 
+use browser_config::BROWSER_NAME;
 use shell_iced::Shell;
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -27,7 +32,7 @@ fn init_logging() {
 ///
 /// Split out from [`main`] so it can be tested without spawning a process.
 pub fn startup_report(shell: &Shell, tab: browser_protocol::ViewId) -> String {
-  let mut out = format!("rowser: opened tab {tab}\n");
+  let mut out = format!("{BROWSER_NAME}: opened tab {tab}\n");
   for row in shell.feature_rows() {
     let _ = writeln!(
       out,
@@ -42,8 +47,36 @@ pub fn startup_report(shell: &Shell, tab: browser_protocol::ViewId) -> String {
 
 fn main() -> ExitCode {
   init_logging();
-  log::info!("rowser starting");
+  log::info!("{BROWSER_NAME} starting");
 
+  // UI by default; headless is opt-in via env var or flag so CI and
+  // display-less machines can still exercise the broker + startup report.
+  if headless_requested() {
+    return headless_main();
+  }
+  match shell_iced::ui::run() {
+    Ok(()) => {
+      log::info!("session ended");
+      ExitCode::SUCCESS
+    }
+    Err(err) => {
+      // `iced::run` errors are almost always "no display backend" on a
+      // headless machine. Point at the opt-out instead of a raw stack.
+      log::error!("UI failed to start: {err}");
+      eprintln!("{BROWSER_NAME}: could not open a window ({err})");
+      eprintln!("{BROWSER_NAME}: re-run with ROWSER_HEADLESS=1 for the headless report");
+      ExitCode::FAILURE
+    }
+  }
+}
+
+/// `ROWSER_HEADLESS=1` or a `--headless` argument selects the text mode.
+fn headless_requested() -> bool {
+  std::env::args().any(|arg| arg == "--headless") || std::env::var("ROWSER_HEADLESS").as_deref() == Ok("1")
+}
+
+/// Text-mode entry: report the security posture and the open tabs, then exit.
+fn headless_main() -> ExitCode {
   let mut shell = Shell::new();
 
   // Report the security-relevant posture once, at startup: what the OS can
@@ -76,7 +109,7 @@ mod tests {
     let report = startup_report(&shell, 0);
     let lines: Vec<&str> = report.lines().skip(1).collect();
     assert_eq!(lines.len(), browser_config::FEATURES.len());
-    assert!(report.starts_with("rowser: opened tab 0\n"));
+    assert!(report.starts_with(&format!("{BROWSER_NAME}: opened tab 0\n")));
   }
 
   #[test]

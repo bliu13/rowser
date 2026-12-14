@@ -1,3 +1,4 @@
+---
 # Dependabot configuration (ADR-0007). Grouped PRs with a cooldown keep the
 # volume manageable; Cargo.lock is committed, so every update is a reviewable
 # diff gated by cargo-deny in CI.

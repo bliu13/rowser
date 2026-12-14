@@ -2,11 +2,14 @@
 //! engine internals. All security decisions live here (or are enforced by
 //! the sandbox layer); shells only present and forward.
 
-use browser_config::FeatureConfig;
+use browser_config::{FeatureConfig, keys};
 use browser_protocol::{Permission, ViewId};
 use std::collections::HashMap;
 
-pub const BROKERED_PERMISSIONS_KEY: &str = "permissions.brokered";
+/// Machine key of the brokered-permissions toggle, referenced from the
+/// centralized key table in `browser-config` so it cannot drift from the
+/// declaration.
+const BROKERED_PERMISSIONS_KEY: &str = keys::BROKERED_PERMISSIONS;
 
 #[derive(Debug, Default)]
 pub struct BrowserState {
@@ -14,6 +17,9 @@ pub struct BrowserState {
   next_view_id: ViewId,
   /// Per-tab permission grants. Empty means denied; only the broker sets these.
   permissions: HashMap<ViewId, Vec<Permission>>,
+  /// Per-tab permission requests awaiting the user's decision. Content can
+  /// only request; the broker records the outcome (ADR-0006).
+  pending: HashMap<ViewId, Vec<Permission>>,
   config: FeatureConfig,
 }
 
@@ -71,12 +77,19 @@ impl BrowserState {
   pub fn close_tab(&mut self, id: ViewId) {
     self.tabs.remove(&id);
     self.permissions.remove(&id);
+    self.pending.remove(&id);
   }
 
   /// Read-only tab lookup. Shells render from this; they never mutate
   /// authoritative state.
   pub fn tab(&self, id: ViewId) -> Option<&Tab> {
     self.tabs.get(&id)
+  }
+
+  /// Every known view id, unordered. Shells that render a tab bar sort or
+  /// present these; the broker owns ordering semantics, not the shell.
+  pub fn tab_ids(&self) -> impl Iterator<Item = &ViewId> {
+    self.tabs.keys()
   }
 
   /// Mutable tab handle, for the broker to apply validated engine events.
@@ -126,6 +139,67 @@ impl BrowserState {
 
   pub fn has_permission(&self, id: ViewId, permission: &Permission) -> bool {
     self.permissions.get(&id).is_some_and(|g| g.contains(permission))
+  }
+
+  /// Content has requested a permission. Brokered sessions record the
+  /// request as pending until the user decides (ADR-0006: neither content
+  /// nor a driver ever grants itself); unbrokered sessions — the declared
+  /// downgrade — record the grant directly, matching `grant_permission`.
+  ///
+  /// Returns `false` for an unknown tab: content cannot mint pending state
+  /// by naming a view id it was not given. A request that is already
+  /// pending or already granted is accepted without a second prompt.
+  pub fn request_permission(&mut self, id: ViewId, permission: Permission) -> bool {
+    if !self.tabs.contains_key(&id) {
+      return false;
+    }
+    if !self.config.is_enabled(BROKERED_PERMISSIONS_KEY) {
+      log::warn!("granting {permission:?} to tab {id} without brokering (permissions.brokered is off)");
+      self.permissions.entry(id).or_default().push(permission);
+      return true;
+    }
+    if self
+      .permissions
+      .get(&id)
+      .is_some_and(|grants| grants.contains(&permission))
+    {
+      return true; // already held: nothing to ask
+    }
+    let pending = self.pending.entry(id).or_default();
+    if !pending.contains(&permission) {
+      pending.push(permission);
+    }
+    true
+  }
+
+  /// Permissions requested for a tab but not yet decided, in arrival
+  /// order. Shells render the user prompt from this.
+  pub fn pending_permissions(&self, id: ViewId) -> impl Iterator<Item = &Permission> {
+    match self.pending.get(&id) {
+      Some(pending) => pending.iter(),
+      None => [].iter(),
+    }
+  }
+
+  /// The user decided a pending request. `allow` records the grant through
+  /// the brokered path; denial only clears the request. Returns `false`
+  /// when nothing was pending (stale prompt, already decided, or an
+  /// unknown view) — a decision is only meaningful for a live request.
+  pub fn resolve_permission(&mut self, id: ViewId, permission: Permission, allow: bool) -> bool {
+    let Some(pending) = self.pending.get_mut(&id) else {
+      return false;
+    };
+    if !pending.contains(&permission) {
+      return false;
+    }
+    pending.retain(|p| *p != permission);
+    if pending.is_empty() {
+      self.pending.remove(&id);
+    }
+    if allow {
+      self.grant_permission(id, permission);
+    }
+    true
   }
 }
 
@@ -252,5 +326,106 @@ mod tests {
   fn has_permission_is_false_for_tabs_without_grants() {
     let state = BrowserState::default();
     assert!(!state.has_permission(0, &Permission::Camera));
+  }
+
+  /// A request is not a grant: brokered sessions hold it pending until
+  /// the user decides (ADR-0006).
+  #[test]
+  fn requests_become_pending_without_granting() {
+    let mut state = BrowserState::default();
+    let a = state.new_tab("https://a.example".into());
+    assert!(state.request_permission(a, Permission::Camera));
+    assert!(!state.has_permission(a, &Permission::Camera));
+    assert_eq!(
+      state.pending_permissions(a).copied().collect::<Vec<_>>(),
+      vec![Permission::Camera]
+    );
+  }
+
+  #[test]
+  fn repeated_requests_do_not_duplicate_pending() {
+    let mut state = BrowserState::default();
+    let a = state.new_tab("https://a.example".into());
+    assert!(state.request_permission(a, Permission::Camera));
+    assert!(state.request_permission(a, Permission::Camera));
+    assert_eq!(state.pending_permissions(a).count(), 1);
+  }
+
+  #[test]
+  fn requests_for_unknown_tabs_are_refused() {
+    let mut state = BrowserState::default();
+    assert!(!state.request_permission(404, Permission::Camera));
+  }
+
+  #[test]
+  fn requests_are_skipped_when_already_granted() {
+    let mut state = BrowserState::default();
+    let a = state.new_tab("https://a.example".into());
+    assert!(state.grant_permission(a, Permission::Camera));
+    assert!(state.request_permission(a, Permission::Camera));
+    assert_eq!(state.pending_permissions(a).count(), 0, "no prompt for a held grant");
+  }
+
+  /// Both branches of `permissions.brokered`: brokered requests wait for
+  /// the user; unbrokered (the declared downgrade) grants directly.
+  #[test]
+  fn unbrokered_requests_grant_directly() {
+    let mut state = BrowserState::default();
+    let a = state.new_tab("https://a.example".into());
+    state.config_mut().set(BROKERED_PERMISSIONS_KEY, false);
+    assert!(state.request_permission(a, Permission::Camera));
+    assert!(state.has_permission(a, &Permission::Camera));
+    assert_eq!(state.pending_permissions(a).count(), 0);
+  }
+
+  #[test]
+  fn resolving_allow_grants_and_clears_pending() {
+    let mut state = BrowserState::default();
+    let a = state.new_tab("https://a.example".into());
+    state.request_permission(a, Permission::Camera);
+    assert!(state.resolve_permission(a, Permission::Camera, true));
+    assert!(state.has_permission(a, &Permission::Camera));
+    assert_eq!(state.pending_permissions(a).count(), 0);
+  }
+
+  #[test]
+  fn resolving_deny_clears_pending_without_granting() {
+    let mut state = BrowserState::default();
+    let a = state.new_tab("https://a.example".into());
+    state.request_permission(a, Permission::Camera);
+    assert!(state.resolve_permission(a, Permission::Camera, false));
+    assert!(!state.has_permission(a, &Permission::Camera));
+    assert_eq!(state.pending_permissions(a).count(), 0);
+  }
+
+  #[test]
+  fn resolving_without_a_pending_request_is_false() {
+    let mut state = BrowserState::default();
+    let a = state.new_tab("https://a.example".into());
+    assert!(!state.resolve_permission(a, Permission::Camera, true));
+    assert!(!state.resolve_permission(404, Permission::Camera, true));
+    assert!(!state.has_permission(a, &Permission::Camera));
+  }
+
+  #[test]
+  fn multiple_pending_requests_resolve_independently() {
+    let mut state = BrowserState::default();
+    let a = state.new_tab("https://a.example".into());
+    state.request_permission(a, Permission::Camera);
+    state.request_permission(a, Permission::Microphone);
+    assert!(state.resolve_permission(a, Permission::Camera, true));
+    assert_eq!(
+      state.pending_permissions(a).copied().collect::<Vec<_>>(),
+      vec![Permission::Microphone]
+    );
+  }
+
+  #[test]
+  fn closing_a_tab_drops_its_pending_requests() {
+    let mut state = BrowserState::default();
+    let a = state.new_tab("https://a.example".into());
+    state.request_permission(a, Permission::Camera);
+    state.close_tab(a);
+    assert_eq!(state.pending_permissions(a).count(), 0);
   }
 }

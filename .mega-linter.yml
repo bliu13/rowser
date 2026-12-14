@@ -1,3 +1,4 @@
+---
 # MegaLinter configuration (ADR-0007).
 #
 # Scope: this repo is Rust + docs + config. Rust linting is deliberately NOT
@@ -36,3 +37,11 @@ ENABLE:
 # Lint scope is controlled by the workflow: VALIDATE_ALL_CODEBASE is true, so
 # the whole tree is checked rather than just the PR diff. Nothing here
 # overrides it.
+
+# zizmor's artipacked audit resolves SHA-pinned actions by listing the
+# action repository's tags over git, which needs a working GitHub token.
+# MegaLinter replaces secret-looking variables (GITHUB_TOKEN included) with a
+# placeholder before linters run, and zizmor then sends that placeholder as a
+# git credential and gets a 401. Un-hide the real token for zizmor only.
+ACTION_ZIZMOR_UNSECURED_ENV_VARIABLES:
+  - GITHUB_TOKEN
