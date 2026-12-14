@@ -1,0 +1,62 @@
+# MegaLinter: repo-wide linting for everything CI does not already cover
+# (ADR-0007). Rust linting stays in the host-checks job, which is stricter;
+# this job covers scripts, workflows, docs, and config.
+#
+# Trigger: pull requests only. Direct pushes to main are covered by the CI
+# workflow's own checks; MegaLinter runs on the PR that precedes them, so the
+# docs and config it lints are gated before they land.
+#
+# Cost: the documentation flavor image, and one run per PR. No scheduled or
+# push runs, so this never burns compute on commits nobody is reviewing.
+#
+# Reporting only: no APPLY_FIXES. A bot committing fixes would contradict the
+# project's no-unrequested-commits rule and hide real problems behind green.
+
+name: MegaLinter
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  megalinter:
+    name: MegaLinter
+    runs-on: ubuntu-latest
+    permissions:
+      # Checks + PR comment reporting only; no write access to contents.
+      contents: read
+      checks: write
+      pull-requests: write
+    steps:
+      # Shallow clone: the full tree is linted, so no history is needed.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The documentation flavor is a superset of everything .mega-linter.yml
+      # enables (shell, actionlint, yamllint, markdownlint, jsonlint,
+      # editorconfig-checker, cspell). It pulls a smaller image than the full
+      # one, which is what makes the job start faster.
+      - name: MegaLinter
+        uses: oxsecurity/megalinter/flavors/documentation@f2fe8c1cba37091848df3e524066c8c23ef353ed # v10.2.0
+        env:
+          # Lint the full tree rather than the PR diff. MegaLinter's diff mode
+          # needs fetch-depth and leaves untouched files unchecked, so a typo
+          # committed earlier is never reported. The repo is small enough that
+          # a full run costs about the same as a diff run.
+          VALIDATE_ALL_CODEBASE: true
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Archive reports
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: megalinter-reports
+          path: |
+            megalinter-reports
+            mega-linter.log

@@ -1,0 +1,7 @@
+# Pinned toolchain for reproducible builds. "Latest stable" drifts; this file
+# is updated deliberately (bump the version in a reviewed commit).
+#
+# Rationale for staying on stable: see docs/decisions/0002-safe-stable-rust.md.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,15 @@
+<!-- Copilot reads this file automatically. The full agent guidance lives in
+     AGENTS.md at the workspace root; this pointer keeps the two from
+     drifting. -->
+
+See [`AGENTS.md`](../AGENTS.md) for the full guidance: hard rules (stable
+Rust only, no `unsafe`, clippy warning-free, fixed-width wire types),
+layout, conventions, validation commands, and known pitfalls.
+
+Key reminders:
+
+- Never run `./mach build` in `../servo/`.
+- Validate locally with `./scripts/test-local.sh`; portability is CI's job
+  (`cargo test --workspace`, `cargo clippy --workspace --all-targets`).
+- License is MPL-2.0, matching Servo (see ADR-0004).
+- Do not commit or create branches unless explicitly asked.

@@ -1,0 +1,45 @@
+# Dependabot configuration (ADR-0007). Grouped PRs with a cooldown keep the
+# volume manageable; Cargo.lock is committed, so every update is a reviewable
+# diff gated by cargo-deny in CI.
+#
+# Grouping policy: one PR per ecosystem. Each ecosystem's updates land in a
+# single grouped PR rather than one PR per dependency — review them as a batch,
+# with CI (tests, clippy, cargo-deny) as the gate.
+#
+# The github-actions pin uses SHA hashes with the version as a trailing comment
+# (see .github/workflows/); Dependabot can only bump a SHA pin when that comment
+# is present, so the comments in the workflows are required for updates here.
+#
+# Docs: https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+
+version: 2
+updates:
+  # Rust dependencies (direct + transitive), one grouped PR.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    allow:
+      - dependency-type: direct
+      - dependency-type: indirect
+    groups:
+      rust-dependencies:
+        patterns:
+          - "*"
+
+  # GitHub Actions: keep the SHA pins current (supply-chain hygiene for the
+  # workflows themselves). One grouped PR.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns:
+          - "*"

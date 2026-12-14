@@ -1,0 +1,6 @@
+# Placeholder so the directory survives a git checkout.
+#
+# `arch.rs` documents one file per ISA (`x86_64.rs`, `aarch64.rs`, `riscv64.rs`)
+# landing here. Git does not track empty directories, so without this file the
+# documented layout would silently vanish on clone. Delete once the first
+# ISA-specific module exists.

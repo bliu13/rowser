@@ -1,0 +1,28 @@
+[package]
+name = "rowser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+description = "rowser browser entry point."
+# Not published to crates.io; see browser-protocol for the rationale.
+publish = false
+
+[[bin]]
+name = "rowser"
+path = "src/main.rs"
+
+[dependencies]
+browser-protocol = { workspace = true }
+browser-config = { workspace = true }
+browser-core = { workspace = true }
+browser-sandbox = { workspace = true }
+browser-engine-servo = { workspace = true }
+shell-iced = { workspace = true }
+# The binary owns process-level concerns: logging setup lives here so the
+# library crates stay facade-only (`log` macros, no backend).
+log = { workspace = true }
+env_logger = { workspace = true }
+
+[lints]
+workspace = true

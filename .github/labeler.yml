@@ -1,0 +1,63 @@
+# Path-based labeling configuration for actions/labeler.
+# Docs: https://github.com/actions/labeler
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "*.md"
+          - "AGENTS.md"
+
+protocol:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-protocol/**"
+
+core:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-core/**"
+
+sandbox:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-sandbox/**"
+
+platform:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-platform/**"
+
+engine:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-engine-servo/**"
+
+shell:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/shell-iced/**"
+
+config:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-config/**"
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - ".mega-linter.yml"
+          - ".cspell.json"
+
+scripts:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "scripts/**"
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "crates/*/Cargo.toml"

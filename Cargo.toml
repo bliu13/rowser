@@ -1,0 +1,91 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/browser-protocol",
+  "crates/browser-config",
+  "crates/browser-platform",
+  "crates/browser-core",
+  "crates/browser-sandbox",
+  "crates/browser-engine-servo",
+  "crates/shell-iced",
+  "crates/rowser",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+rust-version = "1.85"
+
+# MSRV policy (ADR-0008):
+#   - `rust-version = "1.85"` is the minimum that compiles the workspace.
+#   - Local development pins a newer stable (rust-toolchain.toml) for PGO and
+#     the latest features; that's separate from the supported floor.
+#   - Dependabot updates Cargo.lock on PRs; CI must pass `--locked` so it
+#     never silently bumps transitive deps. When a dep's MSRV rises above our
+#     floor, the fix is to bump `rust-version` (and update `rust-toolchain.toml`
+#     if the new floor becomes the development target).
+#   - Enforced: `cargo clippy --workspace -- -D clippy::incompatible_msrv`
+#     catches uses of std/sync APIs that broke after our floor.
+#   - Rationale for staying at 1.85 (edition 2024 floor): older compilers
+#     lack edition 2024, and 1.85 is the lowest that builds without nightly.
+#     Moving the floor up is a deliberate decision, not an accident.
+
+[workspace.dependencies]
+# `derive` only: this workspace serializes plain data (enums/structs of String,
+# bool, integers). No `rc`, no `arbitrary_precision`, no custom serializers.
+# serde_json is a dev-dependency used solely by tests.
+serde = { version = "1", features = ["derive"] }
+
+# Logging: the `log` facade plus env_logger. Chosen over `tracing` because the
+# browser's logging needs are simple (level-gated state transitions, no spans);
+# `log` is the smaller, more reviewable choice and matches Servo's own usage.
+log = "0.4"
+env_logger = "0.11"
+
+# Internal crates: versioned path deps so cargo-deny sees them as pinned
+# workspace crates, not unversioned "wildcard" dependencies.
+browser-protocol = { path = "crates/browser-protocol", version = "0.1.0" }
+browser-config = { path = "crates/browser-config", version = "0.1.0" }
+browser-platform = { path = "crates/browser-platform", version = "0.1.0" }
+browser-core = { path = "crates/browser-core", version = "0.1.0" }
+browser-sandbox = { path = "crates/browser-sandbox", version = "0.1.0" }
+browser-engine-servo = { path = "crates/browser-engine-servo", version = "0.1.0" }
+shell-iced = { path = "crates/shell-iced", version = "0.1.0" }
+
+# Stable toolchain only. No `#![feature(...)]` gates and no `unsafe` anywhere in
+# the workspace; the sandbox layer delegates to kernel-enforced policy rather
+# than hand-rolled memory safety.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+# Debug builds favour fast iteration and readable traces over speed.
+[profile.dev]
+opt-level = 0
+debug = 2
+incremental = true
+
+# Dependencies never benefit from debug assertions; build them optimized.
+[profile.dev.package]
+"*" = { opt-level = 3 }
+
+# `cargo test` keeps debug assertions so overflow/UB-class bugs still trip.
+[profile.test]
+opt-level = 1
+debug-assertions = true
+
+# Release: throughput and binary size for anything shipped.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+incremental = false

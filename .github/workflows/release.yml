@@ -1,0 +1,193 @@
+# Release workflow (ADR-0008).
+#
+# Trigger: tag push `v*` ONLY. Never on branch pushes or PRs.
+# Guards: (1) tag-only firing, (2) release-exists check via GitHub API.
+#
+# The tag is the release marker. A bump to Cargo.toml without a tag is
+# not a release; a tag without a matching Cargo.toml version is an error.
+#
+# Every `uses:` is pinned to an immutable commit SHA with the version as
+# a trailing comment (ADR-0007). The comment is load-bearing for Dependabot.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must match rust-toolchain.toml and ci.yml.
+  RUST_TOOLCHAIN: 1.100.1
+
+jobs:
+  # Gate: verify the tag matches the workspace version, the local test
+  # suite passes (ADR-0008), and no release already exists for this tag.
+  # Runs before any build.
+  verify:
+    name: Verify tag & version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.tag.outputs.tag }}
+      exists: ${{ steps.exists.outputs.exists }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Every member inherits `version.workspace = true`, so any member's
+      # version is the workspace version. `packages[0]` would be arbitrary
+      # (Cargo orders members by path); assert uniformity instead.
+      - name: Extract workspace version
+        id: version
+        run: |
+          versions=$(cargo metadata --no-deps --format-version 1 | \
+            jq -r '.workspace_members as $m
+              | [.packages[] | select(.id as $id | $m | index($id)) | .version]
+              | unique | .[]')
+          count=$(printf '%s\n' "$versions" | grep -c .)
+          if [[ "$count" != "1" ]]; then
+            echo "::error::Workspace members disagree on version: $(printf '%s, ' "$versions")"
+            exit 1
+          fi
+          echo "version=$versions" >> "$GITHUB_OUTPUT"
+          echo "Workspace version: $versions"
+
+      - name: Extract tag
+        id: tag
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Tag: $tag"
+
+      # ADR-0008: the local test suite must pass before any artifact
+      # uploads. Tag pushes do not trigger ci.yml, so the gate lives here.
+      - name: Local tests (tests + fmt + clippy)
+        run: ./scripts/test-local.sh
+
+      - name: Verify tag matches version
+        run: |
+          expected="v${{ steps.version.outputs.version }}"
+          actual="${{ steps.tag.outputs.tag }}"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Tag mismatch: tag is '$actual' but workspace version is '${{ steps.version.outputs.version }}' (expected tag '$expected')"
+            exit 1
+          fi
+          echo "Tag matches version: $actual"
+
+      - name: Check release does not already exist
+        id: exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ steps.tag.outputs.tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::warning::Release for tag '$tag' already exists; skipping build."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Build: only runs if verify passes and the release doesn't already exist.
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    if: needs.verify.outputs.exists != 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86-64 (glibc) — primary development target.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: rowser-linux-x86_64
+          # Linux ARM64 (glibc). Cross-linked on ubuntu-latest; the build
+          # step installs the aarch64-linux-gnu cross-linker explicitly
+          # rather than assuming runner preinstalled tooling.
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            artifact: rowser-linux-aarch64
+          # Linux musl (static) — glibc-free alternative for x86-64.
+          # aarch64 musl is intentionally NOT shipped: no cross-linker is
+          # available on ubuntu-latest for it, and the glibc aarch64 binary
+          # covers the ARM64 use case.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: rowser-linux-x86_64-musl
+          # macOS ARM64 — Apple Silicon (primary macOS target; x86-64 Macs
+          # are legacy hardware, deferred).
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: rowser-macos-aarch64
+          # Windows x86-64 (MSVC).
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: rowser-windows-x86_64.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # `toolchain` is required: the action defaults to the pinned @rev, and a
+      # SHA pin selects no toolchain, so omitting it fails the step.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cross-linker (Linux ARM64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build (release, locked)
+        run: cargo build --release --locked --target ${{ matrix.target }} -p rowser
+
+      - name: Rename artifact
+        run: |
+          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+            cp target/${{ matrix.target }}/release/rowser.exe ${{ matrix.artifact }}
+          else
+            cp target/${{ matrix.target }}/release/rowser ${{ matrix.artifact }}
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+          retention-days: 30
+
+  # Release: create the GitHub Release and attach all artifacts.
+  release:
+    name: Create GitHub Release
+    needs: [verify, build]
+    if: needs.verify.outputs.exists != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+
+      - name: Create Release
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: rowser ${{ needs.verify.outputs.tag }}
+          draft: false
+          prerelease: ${{ contains(needs.verify.outputs.tag, '-') }}
+          files: artifacts/**/*
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

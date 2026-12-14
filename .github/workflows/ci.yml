@@ -1,0 +1,224 @@
+# CI (ADR-0007). Fast feedback on host arch; full portability matrix +
+# supply-chain checks. Concurrency: one run per branch/PR, cancel-in-progress.
+# Caching: Swatinem/rust-cache for incremental builds.
+#
+# Every `uses:` is pinned to an immutable commit SHA with the version as
+# a trailing comment (ADR-0007). The comment is load-bearing for Dependabot.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned in one place: rust-toolchain.toml and every `uses:` below must
+  # agree. Dependabot does not rewrite either, so bump both by hand.
+  RUST_TOOLCHAIN: 1.100.1
+  # Release-tool versions. Installed from published binaries rather than
+  # built from source. deny.toml documents the matching schema version.
+  CARGO_DENY_VERSION: 0.22.3
+  CARGO_LLVM_COV_VERSION: 0.9.4
+  # Upstream publishes no checksum sidecar for cargo-llvm-cov, so the digest
+  # is pinned here. Bump together with the version above.
+  CARGO_LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
+
+# One run per branch/PR; cancel old runs when a new commit lands.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fast gate: tests + clippy + coverage on the development architecture.
+  host-checks:
+    name: Host checks (x86-64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # `toolchain` is required: the action defaults to the pinned @rev, and a
+      # SHA pin selects no toolchain, so omitting it fails the step.
+      # rustfmt and clippy are requested explicitly so the three checks below
+      # share one toolchain install instead of fetching components later.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Covers the headless smoke test too; it is a member of the workspace.
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      - name: Format (rustfmt must stay clean)
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (must be warning-free, MSRV-aware)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings -D clippy::incompatible_msrv
+
+      # Note: the report is the text summary, not raw LCOV. cargo-llvm-cov
+      # writes the summary table to --output-path under --summary-only, so the
+      # artifact is named for what it holds.
+      #
+      # Published binary rather than `cargo install`: building cargo-llvm-cov
+      # from source dominated this job. Upstream ships no checksum sidecar,
+      # so the tarball is verified against the digest recorded in
+      # CARGO_LLVM_COV_SHA256 instead of being taken on trust.
+      - name: Install cargo-llvm-cov
+        run: |
+          base="https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}"
+          asset="cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "${base}/${asset}" --output "${asset}"
+          echo "${CARGO_LLVM_COV_SHA256}  ${asset}" | sha256sum --check
+          tar xzf "${asset}"
+          # The tarball extracts a single flat `cargo-llvm-cov` binary, which
+          # is exactly the name cargo dispatches `cargo llvm-cov` to.
+          echo "$PWD" >> "$GITHUB_PATH"
+
+      # Coverage instruments the build, so it cannot reuse the plain
+      # test/clippy artifacts; it is the one step that recompiles.
+      - name: Coverage
+        run: |
+          cargo llvm-cov --version
+          cargo llvm-cov --workspace --summary-only --output-path coverage-summary.txt
+
+      # Report: upload coverage summary as an artifact (free for public repos).
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report
+          path: |
+            coverage-summary.txt
+          retention-days: 7
+
+      # Report: surface coverage in the Actions summary (free, no artifact).
+      - name: Coverage summary
+        if: always()
+        run: |
+          if [[ -f coverage-summary.txt ]]; then
+            echo "## Coverage report" >> "$GITHUB_STEP_SUMMARY"
+            echo "\`\`\`"
+            cat coverage-summary.txt >> "$GITHUB_STEP_SUMMARY" || true
+            echo "\`\`\`"
+          fi
+
+  # Portability matrix: every crate must compile for every supported target.
+  # Library crates only — linking a cross binary needs a cross-linker and
+  # target libc most runners lack; the Rust front end is what catches
+  # portability regressions. Mirrors scripts/check-targets.sh.
+  #
+  # Note on what this job proves: it verifies the crates *compile* for each
+  # target, not that they behave correctly there. In particular the Windows
+  # rows only exercise the `Unsupported` platform fallback (no AppContainer
+  # implementation exists yet), and the BSD/Redox rows likewise report no
+  # sandbox primitive. A green Windows cell means "builds", never "confined".
+  cross-targets:
+    name: Cross targets (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux (glibc + musl)
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: riscv64gc-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: riscv64a23-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+          - os: ubuntu-latest
+            target: riscv64gc-unknown-linux-musl
+          # BSDs
+          - os: ubuntu-latest
+            target: x86_64-unknown-freebsd
+          - os: ubuntu-latest
+            target: aarch64-unknown-freebsd
+          - os: ubuntu-latest
+            target: x86_64-unknown-netbsd
+          # Redox
+          - os: ubuntu-latest
+            target: x86_64-unknown-redox
+          # macOS
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          # Windows (MSVC)
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      # shell: bash is explicit because Windows runners default to PowerShell,
+      # which cannot parse this loop. Every runner image ships Git Bash.
+      - name: Build all crates
+        shell: bash
+        run: |
+          failed=0
+          for crate in browser-protocol browser-config browser-platform \
+                       browser-core browser-sandbox browser-engine-servo shell-iced; do
+            if ! cargo build --release --locked --target "${{ matrix.target }}" -p "$crate"; then
+              echo "FAIL $crate (${{ matrix.target }})"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  # Supply-chain: cargo-deny checks licenses, bans, advisories, sources.
+  supply-chain:
+    name: Supply chain (cargo-deny)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # cargo-deny reads the manifest graph and never compiles our code, so no
+      # Rust toolchain is installed here.
+      #
+      # Published binary rather than `cargo install`: building from source cost
+      # more than two minutes per run. The release ships a sha256 sidecar, so
+      # the download is verified rather than trusted.
+      - name: Install cargo-deny
+        run: |
+          base="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}"
+          asset="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "${base}/${asset}" --output "${asset}"
+          curl --fail --silent --show-error --location --retry 3 \
+            "${base}/${asset}.sha256" --output "${asset}.sha256"
+          echo "$(cat "${asset}.sha256")  ${asset}" | sha256sum --check
+          tar xzf "${asset}"
+
+      # Invoked as the binary, not `cargo deny`: that keeps the job independent
+      # of a toolchain being on PATH.
+      - run: ./cargo-deny-${{ env.CARGO_DENY_VERSION }}-x86_64-unknown-linux-musl/cargo-deny check

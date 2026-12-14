@@ -1,0 +1,385 @@
+//! OS-specific capabilities behind one small, auditable interface.
+//!
+//! # Organization
+//!
+//! This crate separates two orthogonal axes:
+//!
+//! - **Operating system** — `os/<name>.rs`, one file per OS
+//!   (`os/unix.rs`, `os/darwin.rs`; `os/windows.rs` to come), selected by the
+//!   flat `#[cfg]` table in this file.
+//! - **Instruction set** — the `arch` module, one submodule per ISA
+//!   (`arch/x86_64.rs`, `arch/aarch64.rs`, `arch/riscv64.rs` as they are
+//!   needed). Architecture facts are CPU properties (cache lines, atomic
+//!   widths, feature detection); they never mix into OS modules.
+//!
+//! The rule for auditing: anything OS- or architecture-specific must be
+//! importable by reading exactly one module. Generic logic never contains
+//! `cfg(target_os)` or `cfg(target_arch)` inline — it calls a trait method
+//! and lets this layer decide.
+//!
+//! This mirrors the pattern used by Servo (`ports/servoshell/platform/` with
+//! per-OS submodules) and by Chromium (`sandbox/` policies split per platform),
+//! with one simplification: we use plain `#[cfg]` attributes instead of the
+//! `cfg-if` macro, because the branches here are few and flat. Reach for
+//! `cfg-if` only when branch structure grows nested.
+//!
+//! # Adding an OS
+//!
+//! 1. Create `os/<name>.rs` implementing [`Platform`] (or re-exporting a
+//!    close relative's implementation when the OS is a close relative, e.g.
+//!    PureDarwin reuses the macOS module).
+//! 2. Add one `#[cfg]` selector below.
+//! 3. Nothing else in the workspace changes.
+//!
+//! Unsupported OSes compile to [`Unsupported`], which reports honestly at
+//! runtime instead of failing to build on machines we have not tested.
+
+mod arch;
+mod os;
+
+#[cfg(any(
+  target_os = "linux",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd",
+  target_os = "redox"
+))]
+pub use os::unix::UnixPlatform;
+
+#[cfg(target_os = "macos")]
+pub use os::darwin::DarwinPlatform;
+
+/// Capabilities that vary by operating system.
+///
+/// Deliberately tiny. Every method must be trivially explainable in a review;
+/// if an implementation needs more than a screen of code, it belongs in a
+/// dedicated crate with its own tests, not here.
+pub trait Platform {
+  /// Canonical name of the OS this implementation targets, e.g. `"linux"`.
+  fn name(&self) -> &'static str;
+
+  /// The kernel-enforced sandbox primitive available for content processes.
+  ///
+  /// Returning `None` means no sandbox is available; callers must treat the
+  /// session as uncontained and surface that to the user rather than
+  /// silently proceeding.
+  fn sandbox_primitive(&self) -> Option<SandboxPrimitive>;
+
+  /// The mechanism for spawning a reduced-privilege content process.
+  fn process_spawn_support(&self) -> ProcessSpawnSupport;
+
+  /// The packaging/MAC environment this process is running in.
+  ///
+  /// Default: nothing detected. OS modules override where they have a
+  /// reliable detection path (Linux: MAC + container markers).
+  fn deployment_environment(&self) -> DeploymentEnvironment {
+    DeploymentEnvironment::unknown()
+  }
+}
+
+/// Kernel sandboxing mechanisms we know how to drive.
+///
+/// Variants may be declared before the driving code exists: a platform module
+/// must never report `Some(...)` until it can actually enforce the mechanism,
+/// so unused variants today are forward declarations, not overstatements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxPrimitive {
+  /// seccomp-bpf syscall filter plus namespaces (Linux).
+  SeccompNamespaces,
+  /// Landlock access control (Linux, additive to seccomp).
+  Landlock,
+  /// Seatbelt / App Sandbox (macOS).
+  Seatbelt,
+  /// AppContainer (Windows).
+  AppContainer,
+  /// Capsicum capability mode: `cap_enter(2)` restricts the process to
+  /// operations on explicitly granted descriptors (`cap_rights_limit(2)`),
+  /// cutting off global namespaces. FreeBSD.
+  ///
+  /// Not yet driven; see `os/unix.rs`.
+  Capsicum,
+  /// pledge(2): an irreversible allowlist of syscall classes (`stdio`,
+  /// `rpath`, `inet`, ...) that can only be reduced, never regained.
+  /// OpenBSD 5.9+.
+  ///
+  /// Not yet driven; see `os/unix.rs`. OpenBSD source support is untested:
+  /// rustup does not distribute the target on stable, so it is never
+  /// compile-verified.
+  Pledge,
+  /// unveil(2): per-path filesystem visibility, designed to pair with
+  /// pledge(2). OpenBSD.
+  ///
+  /// Not yet driven; see `os/unix.rs`. Untested like `Pledge`.
+  Unveil,
+}
+
+/// What the OS gives us for launching a restricted child process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessSpawnSupport {
+  /// Whether a child can be started with reduced privileges directly.
+  pub reduced_privilege_spawn: bool,
+  /// Whether the child can be confined immediately at spawn (before any
+  /// user code runs) rather than after a handshake.
+  pub confine_at_spawn: bool,
+}
+
+/// Packaging/distribution environment rowser is running inside.
+///
+/// Orthogonal to [`SandboxPrimitive`]: the kernel primitive is something we
+/// drive ourselves; these are enforced by the *distribution or runtime* we
+/// were packaged into. We detect and report them (Chromium and Firefox both
+/// adapt to their packaging environment) but never claim to enforce them.
+///
+/// Detection is best-effort and environment-probed; an empty report means
+/// "no known environment detected", not "no environment exists".
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeploymentEnvironment {
+  /// Mandatory access control profile active on Linux.
+  pub mac: Option<MacPolicy>,
+  /// Package/runtime environment rowser was launched from.
+  pub packaging: Option<Packaging>,
+  /// Whether we are running inside a container (namespace-isolated).
+  pub containerized: bool,
+}
+
+impl DeploymentEnvironment {
+  /// An empty environment: nothing detected.
+  pub const fn unknown() -> Self {
+    Self {
+      mac: None,
+      packaging: None,
+      containerized: false,
+    }
+  }
+
+  /// Whether anything at all was detected.
+  pub const fn is_unknown(&self) -> bool {
+    self.mac.is_none() && self.packaging.is_none() && !self.containerized
+  }
+}
+
+/// Linux mandatory access control policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacPolicy {
+  /// SELinux (Fedora, RHEL, Alpine-with-grsec-style deployments).
+  Selinux,
+  /// AppArmor (Debian, Ubuntu, SUSE).
+  Apparmor,
+  /// Smack (Tizen and a few embedded deployments).
+  Smack,
+}
+
+/// Package/runtime environment rowser was launched from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packaging {
+  /// Flatpak (xdg-desktop-portal sandbox, per-app policy).
+  Flatpak,
+  /// Snap (classic confinement is weak; strict confinement is a real
+  /// sandbox with its own apparmor profile and interface policy).
+  Snap,
+  /// AppImage. **Not** a confinement technology — a portable archive
+  /// format. Reported so diagnostics do not mistake it for a sandbox.
+  AppImage,
+  /// Container runtime (Docker, Podman, or any OCI runtime).
+  Container,
+}
+
+/// Fallback for operating systems we have not implemented yet.
+///
+/// Reports `None` sandboxing and no reduced-privilege spawn, so the broker
+/// fails closed and the user sees an honest "uncontained" state.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unsupported;
+
+impl Platform for Unsupported {
+  fn name(&self) -> &'static str {
+    "unsupported"
+  }
+
+  fn sandbox_primitive(&self) -> Option<SandboxPrimitive> {
+    None
+  }
+
+  fn process_spawn_support(&self) -> ProcessSpawnSupport {
+    ProcessSpawnSupport {
+      reduced_privilege_spawn: false,
+      confine_at_spawn: false,
+    }
+  }
+}
+
+/// The platform implementation for the OS being compiled for.
+///
+/// Every selector below is one line and reads like a table; the implementations
+/// live in `os/`.
+#[cfg(target_os = "linux")]
+pub fn platform() -> UnixPlatform {
+  UnixPlatform::linux()
+}
+
+#[cfg(target_os = "freebsd")]
+pub fn platform() -> UnixPlatform {
+  UnixPlatform::freebsd()
+}
+
+#[cfg(target_os = "netbsd")]
+pub fn platform() -> UnixPlatform {
+  UnixPlatform::netbsd()
+}
+
+// OpenBSD selector. Present for source compatibility, but the target is not
+// compile-verified: rustup does not distribute `*-unknown-openbsd` std on
+// stable (Tier-3), and `-Z build-std` is nightly, which the stable-only rule
+// forbids.
+#[cfg(target_os = "openbsd")]
+pub fn platform() -> UnixPlatform {
+  UnixPlatform::openbsd()
+}
+
+#[cfg(target_os = "redox")]
+pub fn platform() -> UnixPlatform {
+  UnixPlatform::redox()
+}
+
+#[cfg(target_os = "macos")]
+pub fn platform() -> os::darwin::DarwinPlatform {
+  os::darwin::DarwinPlatform
+}
+
+// Windows: AppContainer confinement. The implementation module lands with the
+// first Windows-specific work; until then the honest fallback is used.
+//
+// Windows is deliberately NOT emulated in CI. GitHub Actions runs the
+// Windows matrix rows on real `windows-latest` runners, so the code is
+// compiled natively for `*-pc-windows-msvc` (a Tier 1 target with host
+// tools). Wine would only ever add an *execution* layer on top of a build
+// that already runs natively, and it cannot validate Windows containment
+// anyway: AppContainer is enforced by the Windows kernel, which Wine does
+// not implement. Running here would prove less than the native build does.
+// TODO(win): add os/windows.rs with an AppContainer-backed Platform impl.
+// (Path is relative to this crate's src/.)
+#[cfg(target_os = "windows")]
+pub fn platform() -> Unsupported {
+  Unsupported
+}
+
+/// Compile-time answer to "what OS are we on", for tests and diagnostics.
+pub const fn current_os_name() -> &'static str {
+  #[cfg(target_os = "linux")]
+  {
+    "linux"
+  }
+  #[cfg(target_os = "macos")]
+  {
+    "macos"
+  }
+  #[cfg(target_os = "windows")]
+  {
+    "windows"
+  }
+  #[cfg(target_os = "freebsd")]
+  {
+    "freebsd"
+  }
+  #[cfg(target_os = "openbsd")]
+  {
+    "openbsd"
+  }
+  #[cfg(target_os = "netbsd")]
+  {
+    "netbsd"
+  }
+  #[cfg(target_os = "redox")]
+  {
+    "redox"
+  }
+  #[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "redox"
+  )))]
+  {
+    "other"
+  }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+  use super::*;
+
+  /// The selected platform must name itself consistently with the cfg table.
+  #[test]
+  fn selected_platform_matches_compile_time_os() {
+    let p = platform();
+    // Unsupported reports "unsupported"; everything else must agree with
+    // current_os_name(), which is derived from the same cfg conditions.
+    if p.name() != "unsupported" {
+      assert_eq!(p.name(), current_os_name());
+    }
+  }
+
+  #[test]
+  fn unsupported_fails_closed() {
+    let u = Unsupported;
+    assert_eq!(u.sandbox_primitive(), None);
+    assert!(!u.process_spawn_support().reduced_privilege_spawn);
+    assert!(!u.process_spawn_support().confine_at_spawn);
+  }
+
+  /// Linux must select seccomp; this pins the selector table.
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn linux_selects_seccomp() {
+    let p = platform();
+    assert_eq!(p.name(), "linux");
+    assert!(p.sandbox_primitive().is_some());
+  }
+
+  /// BSDs and Redox currently share the Unix module but must still report
+  /// distinct names so diagnostics are truthful.
+  #[cfg(any(
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "redox"
+  ))]
+  #[test]
+  fn bsd_family_reports_its_own_name() {
+    let p = platform();
+    assert_ne!(p.name(), "unsupported");
+    assert_eq!(p.name(), current_os_name());
+  }
+
+  /// Every Unix family member must expose the same trait surface, with
+  /// sandbox availability differing only where documented.
+  #[test]
+  fn unix_family_members_agree_on_interface() {
+    let linux = UnixPlatform::linux();
+    let freebsd = UnixPlatform::freebsd();
+    let netbsd = UnixPlatform::netbsd();
+    let openbsd = UnixPlatform::openbsd();
+    let redox = UnixPlatform::redox();
+    assert_ne!(linux.name(), freebsd.name());
+    assert_ne!(freebsd.name(), netbsd.name());
+    assert_ne!(netbsd.name(), openbsd.name());
+    assert_ne!(openbsd.name(), redox.name());
+    assert!(linux.sandbox_primitive().is_some());
+    // BSDs and Redox declare no sandbox until the driving code exists.
+    assert_eq!(freebsd.sandbox_primitive(), None);
+    assert_eq!(netbsd.sandbox_primitive(), None);
+    assert_eq!(openbsd.sandbox_primitive(), None);
+    assert_eq!(redox.sandbox_primitive(), None);
+  }
+
+  /// The unsupported fallback is always compilable, on any OS.
+  #[test]
+  fn unsupported_is_available_everywhere() {
+    let u = Unsupported;
+    assert_eq!(u.name(), "unsupported");
+  }
+}

@@ -1,0 +1,46 @@
+name: Platform / portability issue
+description: rowser misbehaves or fails to build on a specific OS or architecture
+labels: [portability]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        rowser targets a wide portability matrix (see [`AGENTS.md`](../blob/main/AGENTS.md)
+        and `scripts/check-targets.sh`).
+        Note that some targets are **compile-verified only** — the Windows
+        and BSD platform modules intentionally report no sandbox until
+        AppContainer/pledge/etc. are implemented. A "no sandbox reported"
+        message on those platforms is expected, not a bug.
+  - type: dropdown
+    attributes:
+      label: Target
+      description: Which OS/architecture combination is affected?
+      options:
+        - Linux x86-64 (glibc)
+        - Linux ARM64 (glibc)
+        - Linux RISC-V (glibc)
+        - Linux x86-64 (musl)
+        - Linux ARM64 (musl)
+        - Linux RISC-V (musl)
+        - FreeBSD x86-64
+        - FreeBSD ARM64
+        - NetBSD x86-64
+        - Redox x86-64
+        - macOS x86-64
+        - macOS ARM64
+        - Windows x86-64 (MSVC)
+        - Windows ARM64 (MSVC)
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What happens?
+      description: Build failure, runtime crash, wrong behavior, or missing capability.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: How did you build/run it?
+      description: Exact commands, toolchain version (`rustc --version`), and any cross-compilation setup.
+    validations:
+      required: true
