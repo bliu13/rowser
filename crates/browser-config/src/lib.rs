@@ -358,4 +358,58 @@ mod tests {
     let back: FeatureConfig = serde_json::from_str(&json).expect("deserialize");
     assert!(!back.is_enabled("network.http3"));
   }
+
+  /// The colour-scheme preference defaults to `System` and round-trips
+  /// through set/get; `reset` returns it to the default.
+  #[test]
+  fn theme_preference_defaults_and_round_trips() {
+    let mut config = FeatureConfig::with_defaults();
+    assert_eq!(config.theme(), ThemePreference::System);
+
+    config.set_theme(ThemePreference::Light);
+    assert_eq!(config.theme(), ThemePreference::Light);
+
+    config.set_theme(ThemePreference::Dark);
+    assert_eq!(config.theme(), ThemePreference::Dark);
+
+    // Reset drops the preference back to the shipped default.
+    config.reset();
+    assert_eq!(config.theme(), ThemePreference::System);
+  }
+
+  /// The theme preference is part of the serialized config: a saved session
+  /// keeps the user's palette choice across restarts.
+  #[test]
+  fn theme_survives_serialization() {
+    let mut config = FeatureConfig::with_defaults();
+    config.set_theme(ThemePreference::Light);
+    let json = serde_json::to_string(&config).expect("serialize");
+    let back: FeatureConfig = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(back.theme(), ThemePreference::Light);
+  }
+
+  /// Every declared feature's key must be reachable through the `keys`
+  /// module: a key declared in `FEATURES` but missing from `keys` (or
+  /// vice versa) would let enforcement and the UI drift apart.
+  #[test]
+  fn declared_keys_match_the_key_table() {
+    let declared: Vec<&str> = FEATURES.iter().map(|f| f.key).collect();
+    let table = [
+      keys::SPLIT_PROCESS,
+      keys::OS_POLICY,
+      keys::STRICT_VALIDATION,
+      keys::BROKERED_PERMISSIONS,
+      keys::HTTP3,
+      keys::ZERO_COPY,
+      keys::WEB_PLATFORM,
+      keys::AUTOMATION,
+    ];
+    for key in table {
+      assert!(
+        declared.contains(&key),
+        "key {key} declared in FEATURES but not in keys"
+      );
+    }
+    assert_eq!(declared.len(), table.len(), "keys table must match FEATURES exactly");
+  }
 }

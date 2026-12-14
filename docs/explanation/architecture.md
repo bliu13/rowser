@@ -36,7 +36,7 @@ graph TB
         config["browser-config"]
     end
     subgraph worker["Engine worker (thread today, process later)"]
-        engine["browser-engine-servo (stub)"]
+        engine["browser-engine-servo (stub; real Servo behind the servo feature)"]
     end
     proto["browser-protocol"]
     platform["browser-platform"]

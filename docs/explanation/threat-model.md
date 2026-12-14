@@ -48,6 +48,12 @@ saying so is what keeps security work honest.
   records; disabling brokering is a visible downgrade, not a silent one.
 - **One contract crate**: if any component is compromised, the damage is
   bounded by what the typed protocol allows — nothing else crosses.
+- **URLs are untrusted inputs**: the address bar and any automation request
+  pass `browser-sandbox::validate_navigable_url` before a tab opens or
+  navigates — only absolute `http`/`https` URLs pass, so `file:`, `data:`,
+  `javascript:`, and `about:` never reach the engine by accident. Local-file
+  access must be a deliberate, separate decision, never a side effect of
+  typing or a driver payload.
 - **Logs never carry content**: validation rejections log view ids and event
   kinds, never URLs or payloads — a log file must not become a user-data
   leak.

@@ -382,4 +382,19 @@ mod tests {
     let u = Unsupported;
     assert_eq!(u.name(), "unsupported");
   }
+
+  /// The `Platform` trait's default `deployment_environment` reports
+  /// nothing detected: a platform that does not override it must fail
+  /// closed, never guess. Also pins `is_unknown` for the empty env —
+  /// the only honest value on an OS without a detection path.
+  #[test]
+  fn default_deployment_environment_reports_unknown() {
+    // `Unsupported` does not override the default method, so this covers
+    // the trait default itself (lines that OS modules never reach).
+    let env = Unsupported.deployment_environment();
+    assert!(env.is_unknown());
+    assert!(env.mac.is_none());
+    assert!(env.packaging.is_none());
+    assert!(!env.containerized);
+  }
 }

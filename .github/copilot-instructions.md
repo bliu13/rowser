@@ -9,7 +9,7 @@ layout, conventions, validation commands, and known pitfalls.
 
 Key reminders:
 
-- Never run `./mach build` in `../servo/`.
+- Servo comes from crates.io; never build it from source.
 - Validate locally with `./scripts/test-local.sh`; portability is CI's job
   (`cargo test --workspace`, `cargo clippy --workspace --all-targets`).
 - License is MPL-2.0, matching Servo (see ADR-0004).

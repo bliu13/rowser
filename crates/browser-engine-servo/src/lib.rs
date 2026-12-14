@@ -1,18 +1,28 @@
 //! Servo & script adapter.
 //!
 //! Wraps Servo embedding lifecycles behind the `browser-protocol` contract so
-//! core/shell never touch engine internals. This initial slice is a stub
-//! implementation (echoing navigation events) so the vertical slice — shell →
-//! protocol → engine → shell — can be wired and tested before the real Servo
-//! integration lands. Real integration must:
-//!   - pin Servo via path/git dependency and isolate all FFI/GC-rooting here,
-//!   - translate protocol commands into Servo API calls,
-//!   - export frames as GPU/shared-memory handles (see `FrameHandle`).
+//! core/shell never touch engine internals. Two implementations sit behind
+//! one seam:
+//!   - the **stub** (default): echoes navigation events from a worker thread,
+//!     so the vertical slice — shell → protocol → engine → shell — can be
+//!     wired and tested without building Servo;
+//!   - the **real adapter** (`servo` feature, `servo_adapter` module): runs
+//!     the crates.io Servo engine on a dedicated worker thread, translating
+//!     protocol commands into Servo API calls and Servo callbacks into
+//!     protocol events. All Servo types are isolated there.
+//!
+//! The transport is `crossbeam-channel` (ADR-0005: typed channels, no async
+//! runtime): std-shaped `Sender`/`Receiver` that also support `select!`,
+//! which the real adapter needs to multiplex its event-loop waker with
+//! broker commands without polling.
 
 use browser_config::{FeatureConfig, keys};
 use browser_protocol::{Command, Event};
+use crossbeam_channel::{Receiver, Sender};
 use std::collections::VecDeque;
-use std::sync::mpsc;
+
+#[cfg(feature = "servo")]
+pub mod servo_adapter;
 
 /// Machine key of the process-model toggle, referenced from the centralized
 /// key table in `browser-config` so it cannot drift from the declaration.
@@ -66,12 +76,12 @@ fn push_with_backpressure(queue: &mut VecDeque<Event>, ev: Event) -> bool {
 
 #[derive(Debug)]
 pub struct EngineAdapter {
-  to_shell: mpsc::Sender<Event>,
-  from_shell: mpsc::Receiver<Command>,
+  to_shell: Sender<Event>,
+  from_shell: Receiver<Command>,
 }
 
 impl EngineAdapter {
-  pub fn new(to_shell: mpsc::Sender<Event>, from_shell: mpsc::Receiver<Command>) -> Self {
+  pub fn new(to_shell: Sender<Event>, from_shell: Receiver<Command>) -> Self {
     Self { to_shell, from_shell }
   }
 
@@ -96,13 +106,36 @@ impl EngineAdapter {
           );
         }
         Command::Navigate { id, url } => {
+          // Same terminal-state contract as the real adapter: a load
+          // transition (started -> complete) plus the URL, so a driver
+          // waiting for the terminal state always observes one.
+          let _ = push_with_backpressure(
+            &mut queue,
+            Event::LoadState {
+              id,
+              state: browser_protocol::LoadState::Started,
+            },
+          );
           let _ = push_with_backpressure(&mut queue, Event::UrlChanged { id, url });
+          let _ = push_with_backpressure(
+            &mut queue,
+            Event::LoadState {
+              id,
+              state: browser_protocol::LoadState::Complete,
+            },
+          );
         }
         Command::CloseView { .. }
         | Command::Resize { .. }
         | Command::InputEvent { .. }
         | Command::GrantPermission { .. }
-        | Command::RevokePermission { .. } => {
+        | Command::RevokePermission { .. }
+        // History steps: the stub keeps no session history, so there is
+        // nothing to step through and no event is emitted (content decides
+        // whether a step exists — a real adapter pops its history here
+        // and reports the new URL).
+        | Command::GoBack { .. }
+        | Command::GoForward { .. } => {
           // TODO: wire to Servo once the real adapter lands.
         }
       }
@@ -120,19 +153,26 @@ impl EngineAdapter {
 /// Both variants hand back the same endpoint pair, so callers cannot tell the
 /// topology by inspection: that is the property that lets the two modes share
 /// one codebase.
-pub fn spawn(mode: SpawnMode) -> (mpsc::Sender<Command>, mpsc::Receiver<Event>) {
-  let (to_engine, from_shell) = mpsc::channel();
-  let (to_shell, from_engine) = mpsc::channel();
-  let adapter = EngineAdapter::new(to_shell, from_shell);
+pub fn spawn(mode: SpawnMode) -> (Sender<Command>, Receiver<Event>) {
+  let (to_engine, from_shell) = crossbeam_channel::unbounded();
+  let (to_shell, from_engine) = crossbeam_channel::unbounded();
   // Log the topology decision: it is a security-relevant state transition
-  // (thread vs. future process), not per-event chatter.
+  // (stub vs. real engine, thread vs. future process), not per-event chatter.
   log::info!("engine worker topology: {mode:?}");
-  match mode {
-    SpawnMode::InProcess => std::thread::spawn(move || adapter.run()),
-    // Split mode: spawn a sandboxed child process executing the same
-    // adapter loop over real IPC. Placeholder until sandbox wiring lands.
-    SpawnMode::Split => std::thread::spawn(move || adapter.run()),
-  };
+  #[cfg(feature = "servo")]
+  {
+    // Real engine: Servo's API is single-threaded (Rc-bound), so the whole
+    // engine runs on one dedicated worker thread; the waker pings its event
+    // loop from whatever thread Servo calls it on. The broker never blocks
+    // on it: commands and events cross only through these channels.
+    std::thread::spawn(move || servo_adapter::run(to_shell, from_shell));
+  }
+  #[cfg(not(feature = "servo"))]
+  {
+    let _ = mode;
+    let adapter = EngineAdapter::new(to_shell, from_shell);
+    std::thread::spawn(move || adapter.run());
+  }
   (to_engine, from_engine)
 }
 
@@ -186,14 +226,32 @@ mod tests {
           url: "https://example.com".into(),
         })
         .expect("send");
-      let ev = from_engine.recv().expect("event");
-      match ev {
-        Event::UrlChanged { id, url } => {
-          assert_eq!(id, 1);
-          assert_eq!(url, "https://example.com");
+      // A navigation reports a started load, the new URL, then the terminal
+      // state — the same contract the real adapter honours.
+      let mut got_load = false;
+      let mut got_url = false;
+      for _ in 0..3 {
+        match from_engine.recv().expect("event") {
+          Event::UrlChanged { id, url } => {
+            assert_eq!(id, 1);
+            assert_eq!(url, "https://example.com");
+            got_url = true;
+          }
+          Event::LoadState { id, state } => {
+            assert_eq!(id, 1);
+            assert!(
+              matches!(
+                state,
+                browser_protocol::LoadState::Started | browser_protocol::LoadState::Complete
+              ),
+              "unexpected load state: {state:?}"
+            );
+            got_load = true;
+          }
+          other => panic!("unexpected event for {mode:?}: {other:?}"),
         }
-        other => panic!("unexpected event for {mode:?}: {other:?}"),
       }
+      assert!(got_url && got_load, "navigation must report URL and load state");
     }
   }
 
@@ -263,6 +321,8 @@ mod tests {
         id: 1,
         permission: browser_protocol::Permission::Camera,
       },
+      Command::GoBack { id: 1 },
+      Command::GoForward { id: 1 },
     ];
     for cmd in &cmds {
       to_engine.send(cmd.clone()).expect("send");
@@ -275,6 +335,68 @@ mod tests {
   #[test]
   fn spawn_modes_are_distinct_values() {
     assert_ne!(SpawnMode::InProcess, SpawnMode::Split);
+  }
+
+  /// The stub adapter can be driven directly (no worker thread): this pins
+  /// the command-handling contract independent of `spawn`, so a change to
+  /// `EngineAdapter::run` is caught even if the spawn path changes.
+  #[test]
+  fn stub_adapter_handles_commands_directly() {
+    // Engine-side endpoints: commands in, events out.
+    let (command_tx, command_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let adapter = EngineAdapter::new(event_tx, command_rx);
+    // Run on this thread: the loop exits when `command_tx` is dropped.
+    std::thread::spawn(move || adapter.run());
+
+    command_tx
+      .send(Command::CreateView {
+        id: 7,
+        bounds: browser_protocol::Bounds {
+          x: 0,
+          y: 0,
+          width: 10,
+          height: 10,
+        },
+        url: "https://direct.example".into(),
+      })
+      .expect("send");
+
+    let mut got_url = false;
+    let mut got_load = false;
+    for _ in 0..2 {
+      match event_rx.recv().expect("event") {
+        Event::UrlChanged { id, url } => {
+          assert_eq!(id, 7);
+          assert_eq!(url, "https://direct.example");
+          got_url = true;
+        }
+        Event::LoadState { id, state } => {
+          assert_eq!(id, 7);
+          assert_eq!(state, browser_protocol::LoadState::Complete);
+          got_load = true;
+        }
+        other => panic!("unexpected event: {other:?}"),
+      }
+    }
+    assert!(got_url && got_load);
+    drop(command_tx);
+  }
+
+  /// The stub keeps no session history: a history step must be accepted
+  /// without emitting an event (content decides whether a step exists).
+  #[test]
+  fn stub_history_steps_emit_nothing() {
+    let (command_tx, command_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let adapter = EngineAdapter::new(event_tx, command_rx);
+    std::thread::spawn(move || adapter.run());
+
+    command_tx.send(Command::GoBack { id: 1 }).expect("send");
+    command_tx.send(Command::GoForward { id: 1 }).expect("send");
+    // Ending the sender must not produce any event: the stub has no history.
+    drop(command_tx);
+    assert!(event_rx.recv().is_err(), "history steps must emit nothing");
   }
 
   /// The bounded queue must not grow without limit: pushing far past the
@@ -353,9 +475,10 @@ mod tests {
     while from_engine.recv().is_ok() {
       received += 1;
     }
-    // Every Navigate produces one UrlChanged; the queue bounds how many can
-    // be buffered at once, but all are eventually delivered (no silent loss
-    // of state transitions when the broker keeps draining).
+    // Every Navigate emits a load-started, a UrlChanged, and a terminal
+    // state; the queue bounds how many can be buffered at once, but all are
+    // eventually delivered (no silent loss of state transitions when the
+    // broker keeps draining).
     assert!(received >= 1, "worker must deliver events");
   }
 

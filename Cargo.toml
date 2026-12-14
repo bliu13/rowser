@@ -42,6 +42,12 @@ serde = { version = "1", features = ["derive"] }
 log = "0.4"
 env_logger = "0.11"
 
+# Transport for the shell <-> engine seam (ADR-0005: typed channels, no async
+# runtime). crossbeam-channel is std-shaped (typed Sender/Receiver, Send + Sync)
+# but adds `select!`, which the Servo adapter needs to multiplex its event-loop
+# waker with broker commands on one thread without polling.
+crossbeam-channel = "0.5"
+
 # Internal crates: versioned path deps so cargo-deny sees them as pinned
 # workspace crates, not unversioned "wildcard" dependencies.
 browser-protocol = { path = "crates/browser-protocol", version = "0.1.0" }
