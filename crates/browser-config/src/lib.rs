@@ -112,9 +112,67 @@ pub const FEATURES: &[Feature] = &[
   },
 ];
 
+/// Machine keys of every declared feature. Enforcement code and the settings
+/// UI reference these constants instead of re-spelling the key: a typo in a
+/// re-spelled key resolves to `false` in `is_enabled`, which would silently
+/// disable the toggle it names.
+pub mod keys {
+  /// Separate content process (process model, ADR-0001).
+  pub const SPLIT_PROCESS: &str = "process.model.split";
+  /// OS-level sandbox policy.
+  pub const OS_POLICY: &str = "sandbox.os_policy";
+  /// Strict content validation.
+  pub const STRICT_VALIDATION: &str = "sandbox.strict_validation";
+  /// Brokered permissions.
+  pub const BROKERED_PERMISSIONS: &str = "permissions.brokered";
+  /// HTTP/3.
+  pub const HTTP3: &str = "network.http3";
+  /// Zero-copy frame handoff.
+  pub const ZERO_COPY: &str = "render.zero_copy";
+  /// Experimental web platform features.
+  pub const WEB_PLATFORM: &str = "experimental.web_platform";
+  /// Browser automation (ADR-0006).
+  pub const AUTOMATION: &str = "automation.enabled";
+}
+
 /// Machine key of the automation toggle (ADR-0006). Enforcement code and the
 /// settings UI reference this constant instead of re-spelling the key.
-pub const AUTOMATION_ENABLED_KEY: &str = "automation.enabled";
+pub const AUTOMATION_ENABLED_KEY: &str = keys::AUTOMATION;
+
+/// The browser's display name: the single source of truth for every
+/// user-visible occurrence in code — window title, startup report, and
+/// operator-facing messages. Shells and the binary render from here; no
+/// other code spells the name.
+///
+/// Renaming the browser is mechanical but deliberately multi-step. The
+/// app crate and its folder (`crates/browser-entry`) are product-neutral
+/// and stable — they never change on a rename. Only the product-facing
+/// identity moves:
+/// 1. This constant.
+/// 2. The binary target: `[[bin]] name` in
+///    `crates/browser-entry/Cargo.toml` (the executable users run).
+/// 3. Env-var prefixes derived from the name (`ROWSER_LOG`,
+///    `ROWSER_HEADLESS`), spelled in the binary's `main.rs`.
+/// 4. Docs and CI that name the product: README, AGENTS.md, `docs/`, and
+///    the release artifact names in `.github/workflows/release.yml`. The
+///    `-p browser-entry` build flag and the crate folder are stable.
+pub const BROWSER_NAME: &str = "rowser";
+
+/// The user's colour-scheme preference.
+///
+/// A user preference, so it lives with the feature table rather than in a
+/// UI crate: the settings screen and the shell read the same declaration.
+/// `System` resolves at launch (currently dark); following the OS live and
+/// adding palettes are future changes to this enum, not to widget code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+  /// Resolve from the environment at launch.
+  #[default]
+  System,
+  Dark,
+  Light,
+}
 
 impl Feature {
   /// Look up a declared feature by its machine key.
@@ -131,6 +189,10 @@ impl Feature {
 pub struct FeatureConfig {
   #[serde(default)]
   overrides: HashMap<String, bool>,
+  /// Colour-scheme preference. Kept beside the feature table so appearance
+  /// settings live with the other user-configurable declarations.
+  #[serde(default)]
+  theme: ThemePreference,
 }
 
 impl FeatureConfig {
@@ -161,9 +223,21 @@ impl FeatureConfig {
     true
   }
 
-  /// Drop any override, returning the user to shipped defaults.
+  /// The colour-scheme preference in effect.
+  pub fn theme(&self) -> ThemePreference {
+    self.theme
+  }
+
+  /// Set the colour-scheme preference.
+  pub fn set_theme(&mut self, theme: ThemePreference) {
+    self.theme = theme;
+  }
+
+  /// Drop any override, returning the user to shipped defaults — including
+  /// the colour-scheme preference.
   pub fn reset(&mut self) {
     self.overrides.clear();
+    self.theme = ThemePreference::default();
   }
 
   /// Whether any override differs from the declared default. Drives the

@@ -27,15 +27,15 @@ the process topology — being the stable boundary.
 ## Decision
 
 1. Build the **single-process and split shapes on top of the same
-   `browser-protocol` contract**, so moving from one to the other is an
-   infrastructure change (channel transport), not a redesign.
+    `browser-protocol` contract**, so moving from one to the other is an
+    infrastructure change (channel transport), not a redesign.
 2. Today's `SpawnMode::Split` is a **thread**, not a process. This is
-   accepted explicitly: it exercises the contract and the broker wiring at
-   zero OS risk, and the wire format is already process-safe (fixed-width
-   types, hostile-input validation).
+    accepted explicitly: it exercises the contract and the broker wiring at
+    zero OS risk, and the wire format is already process-safe (fixed-width
+    types, hostile-input validation).
 3. Real process split + kernel sandbox enforcement (seccomp/Landlock on
-   Linux, Capsicum on FreeBSD, pledge/unveil on OpenBSD) lands behind the
-   `process.model.split` and `sandbox.os_policy` feature flags.
+    Linux, Capsicum on FreeBSD, pledge/unveil on OpenBSD) lands behind the
+    `process.model.split` and `sandbox.os_policy` feature flags.
 
 ## Consequences
 

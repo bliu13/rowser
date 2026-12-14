@@ -1,3 +1,4 @@
+---
 # Release workflow (ADR-0008).
 #
 # Trigger: tag push `v*` ONLY. Never on branch pushes or PRs.
@@ -11,7 +12,7 @@
 
 name: Release
 
-on:
+"on":
   push:
     tags:
       - "v*"
@@ -78,11 +79,17 @@ jobs:
         run: ./scripts/test-local.sh
 
       - name: Verify tag matches version
+        env:
+          # Passed through env rather than interpolated into the script:
+          # template expansions inside `run:` blocks are a code-injection
+          # vector (zizmor template-injection); env values are not.
+          WORKSPACE_VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          expected="v${{ steps.version.outputs.version }}"
-          actual="${{ steps.tag.outputs.tag }}"
+          expected="v${WORKSPACE_VERSION}"
+          actual="${TAG}"
           if [[ "$actual" != "$expected" ]]; then
-            echo "::error::Tag mismatch: tag is '$actual' but workspace version is '${{ steps.version.outputs.version }}' (expected tag '$expected')"
+            echo "::error::Tag mismatch: tag is '$actual' but workspace version is '${WORKSPACE_VERSION}' (expected tag '$expected')"
             exit 1
           fi
           echo "Tag matches version: $actual"
@@ -91,8 +98,9 @@ jobs:
         id: exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          tag="${{ steps.tag.outputs.tag }}"
+          tag="${TAG}"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "::warning::Release for tag '$tag' already exists; skipping build."
             echo "exists=true" >> "$GITHUB_OUTPUT"
@@ -106,7 +114,9 @@ jobs:
     needs: verify
     if: needs.verify.outputs.exists != 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Generous bound: hermetic builds (no cache) compile the full dependency
+    # tree from scratch on every run.
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
@@ -151,16 +161,28 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
+      # No build cache here, deliberately. This workflow publishes release
+      # artifacts, and a publishing workflow that reads cached build state is
+      # a cache-poisoning vector: a poisoned cache entry would end up inside
+      # the shipped binaries. Release builds are hermetic instead: every
+      # dependency is compiled from the locked manifest on every run
+      # (zizmor's cache-poisoning audit enforces this).
 
       - name: Install cross-linker (Linux ARM64)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
 
+      # x86-64 release builds (Linux gnu and Windows MSVC) target
+      # x86-64-v2 (SSE4.2, popcnt) so LLVM can auto-vectorize with wider
+      # instructions. This is compiler-driven SIMD, not hand-written: no
+      # `unsafe`, no `target_feature`, and the binary runs on any x86-64 CPU
+      # from ~2009 onward. Cross-target CI and local tests stay at the
+      # portable baseline (v1) to keep the 12-target matrix meaningful; only
+      # the shipped artifacts raise the ISA.
       - name: Build (release, locked)
-        run: cargo build --release --locked --target ${{ matrix.target }} -p rowser
+        env:
+          RUSTFLAGS: ${{ (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc') && '-C target-cpu=x86-64-v2' || '' }}
+        run: cargo build --release --locked --target ${{ matrix.target }} -p browser-entry
 
       - name: Rename artifact
         run: |
@@ -192,14 +214,28 @@ jobs:
         with:
           path: artifacts
 
+      # A script step rather than a release action: the `gh` CLI ships
+      # preinstalled on runners, so a third-party action here is
+      # superfluous (zizmor's superfluous-actions audit). Tag and title go
+      # through env rather than template expansion, for the same injection
+      # reasoning as in the verify job.
       - name: Create Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
-        with:
-          tag_name: ${{ needs.verify.outputs.tag }}
-          name: rowser ${{ needs.verify.outputs.tag }}
-          draft: false
-          prerelease: ${{ contains(needs.verify.outputs.tag, '-') }}
-          files: artifacts/**/*
-          generate_release_notes: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          tag="${TAG}"
+          # download-artifact nests each uploaded artifact in its own
+          # subdirectory (artifacts/<name>/<file>); fail loudly rather than
+          # handing gh an unmatched glob.
+          files=(artifacts/*/*)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "::error::No artifacts found under artifacts/"
+            exit 1
+          fi
+          # Hyphenated tags are semver pre-releases (e.g. v0.1.0-rc1).
+          args=(--title "rowser ${tag}" --generate-notes)
+          if [[ "${tag}" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${tag}" "${files[@]}" "${args[@]}"

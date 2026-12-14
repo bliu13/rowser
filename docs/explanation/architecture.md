@@ -60,7 +60,7 @@ event passes sandbox validation before the broker applies it.
 
 The same channel seam is the browser's automation surface: an external
 driver (test harness or LLM) reaches the shell through injected channels and
-speaks `browser-protocol` messages. `crates/rowser/tests/headless_smoke.rs`
+speaks `browser-protocol` messages. `crates/browser-entry/tests/headless_smoke.rs`
 is the headless CI smoke test that proves this path works without a display
 (see ADR-0005; the control protocol decision is ADR-0006).
 

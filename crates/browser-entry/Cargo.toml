@@ -1,10 +1,10 @@
 [package]
-name = "rowser"
+name = "browser-entry"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MPL-2.0"
-description = "rowser browser entry point."
+description = "Browser entry point."
 # Not published to crates.io; see browser-protocol for the rationale.
 publish = false
 

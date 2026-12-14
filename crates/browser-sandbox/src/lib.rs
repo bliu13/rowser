@@ -7,11 +7,14 @@
 //!   macOS, AppContainer on Windows) is applied at spawn. Never assume it is
 //!   active: `SandboxStatus` is reported and tested per platform.
 
-use browser_config::FeatureConfig;
+use browser_config::{FeatureConfig, keys};
 use browser_platform::{Platform, platform};
 use browser_protocol::{Event, Request};
 
-pub const STRICT_VALIDATION_KEY: &str = "sandbox.strict_validation";
+/// Machine key of the strict-validation toggle, referenced from the
+/// centralized key table in `browser-config` so it cannot drift from the
+/// declaration.
+const STRICT_VALIDATION_KEY: &str = keys::STRICT_VALIDATION;
 
 /// Whether external drivers (test harnesses, LLM agents) may control the
 /// browser at all. Gated by `automation.enabled` (ADR-0006): off by default,

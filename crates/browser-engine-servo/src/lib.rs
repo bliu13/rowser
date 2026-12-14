@@ -9,12 +9,14 @@
 //!   - translate protocol commands into Servo API calls,
 //!   - export frames as GPU/shared-memory handles (see `FrameHandle`).
 
-use browser_config::FeatureConfig;
+use browser_config::{FeatureConfig, keys};
 use browser_protocol::{Command, Event};
 use std::collections::VecDeque;
 use std::sync::mpsc;
 
-pub const SPLIT_PROCESS_KEY: &str = "process.model.split";
+/// Machine key of the process-model toggle, referenced from the centralized
+/// key table in `browser-config` so it cannot drift from the declaration.
+const SPLIT_PROCESS_KEY: &str = keys::SPLIT_PROCESS;
 
 /// Maximum events buffered between the content worker and the broker before
 /// backpressure engages. Bounded so a flooded or compromised content process

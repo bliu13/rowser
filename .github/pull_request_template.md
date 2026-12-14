@@ -1,3 +1,5 @@
+<!-- markdownlint-disable MD041 -->
+
 ## What changed
 
 <!-- One paragraph. What does this PR do, and why? -->

@@ -6,14 +6,14 @@ by the *distribution or runtime*, not by us — we detect and report them
 
 ## What exists, and what it is
 
-| Environment | What it actually is | Our stance |
-| :--- | :--- | :--- |
-| SELinux | Linux MAC (Fedora, RHEL) | Detect via `/sys/fs/selinux/enforce` |
-| AppArmor | Linux MAC (Debian, Ubuntu, SUSE) | Detect via securityfs markers |
-| Flatpak | Desktop-app sandbox (portal-based) | Detect via `/.flatpak-info`, `/app` |
-| Snap | Ubuntu package runtime (strict or classic confinement) | Detect via `/run/snapd`, `/snap` |
-| AppImage | **Portable archive format — not confinement** | Detect via `APPIMAGE`; report so diagnostics do not mistake it for a sandbox |
-| Docker / Podman | OCI containers; Podman is rootless by default | Detect via `/.dockerenv`, `/run/.containerenv`, cgroup markers |
+| Environment     | What it actually is                                    | Our stance                                                                   |
+|:----------------|:-------------------------------------------------------|:-----------------------------------------------------------------------------|
+| SELinux         | Linux MAC (Fedora, RHEL)                               | Detect via `/sys/fs/selinux/enforce`                                         |
+| AppArmor        | Linux MAC (Debian, Ubuntu, SUSE)                       | Detect via securityfs markers                                                |
+| Flatpak         | Desktop-app sandbox (portal-based)                     | Detect via `/.flatpak-info`, `/app`                                          |
+| Snap            | Ubuntu package runtime (strict or classic confinement) | Detect via `/run/snapd`, `/snap`                                             |
+| AppImage        | **Portable archive format — not confinement**          | Detect via `APPIMAGE`; report so diagnostics do not mistake it for a sandbox |
+| Docker / Podman | OCI containers; Podman is rootless by default          | Detect via `/.dockerenv`, `/run/.containerenv`, cgroup markers               |
 
 Detection lives in `browser-platform` (`DeploymentEnvironment`), exposed
 through `browser-sandbox::deployment_environment()`. It is read-only,

@@ -1,10 +1,16 @@
 # cargo-deny configuration: supply-chain hygiene.
 #
 # Run locally with: cargo deny check   (install: cargo install cargo-deny)
-# CI runs it on every push (see .github/workflows/ci.yml).
+# CI runs it when dependency-related files change (see
+# .github/workflows/ci.yml).
 #
 # Policy: minimal, popular, permissively licensed dependencies. Every new
-# dependency must fit these rules; exceptions need an ADR under docs/decisions/.
+# dependency must fit these rules. Tactical exceptions — a single ignored
+# advisory, a permissive license the tree happens to use — need an inline
+# justification here: what, why it cannot be fixed, and the revisit
+# trigger. Policy-level changes — allowing a copyleft license, loosening
+# an advisory gate, admitting a new source — need an ADR under
+# docs/decisions/.
 # Schema follows cargo-deny 0.22 (see EmbarkStudios/cargo-deny#611 for the
 # migration that removed the old per-severity advisory keys).
 
@@ -13,7 +19,6 @@
 targets = [
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
-  "riscv64gc-unknown-linux-gnu",
   "x86_64-unknown-linux-musl",
   "aarch64-apple-darwin",
   "x86_64-pc-windows-msvc",
@@ -23,22 +28,35 @@ targets = [
 # Fail on any known security advisory (RustSec) or unsound dependency.
 unmaintained = "all"
 unsound = "all"
-ignore = []
+ignore = [
+  # ttf-parser is unmaintained and there is no safe upgrade: it reaches us
+  # only transitively through iced (iced -> cosmic-text -> fontdb ->
+  # ttf-parser), whose font stack we do not control. The suggested
+  # alternative (skrifa) is not used by iced. Revisit when iced replaces
+  # or drops the ttf-parser chain. See the header note on exceptions.
+  "RUSTSEC-2026-0192",
+]
 
 [licenses]
 # The project is MPL-2.0 (same as Servo). MPL-2.0 is a file-level copyleft
 # license: it applies to the source files it covers, not to the whole work,
 # so it is compatible with linking against permissively licensed deps.
 # Other copyleft licenses still require an ADR.
+#
+# BSL-1.0 (clipboard-win, error-code) and Zlib (slotmap) are transitive iced
+# dependencies; both are OSI-approved permissive licenses, so they fit the
+# policy above.
 confidence-threshold = 0.9
 allow = [
   "MIT",
   "Apache-2.0",
   "BSD-2-Clause",
   "BSD-3-Clause",
+  "BSL-1.0",
   "ISC",
   "MPL-2.0",
   "Unicode-3.0",
+  "Zlib",
 ]
 
 [bans]
