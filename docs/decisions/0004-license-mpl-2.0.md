@@ -4,9 +4,9 @@
 
 ## Context
 
-The project embeds Servo (vendored at `../servo/`, MPL-2.0) and its crates
-will link against it. Servo's own policy — recorded in its workspace
-manifest — is MPL-2.0 for all published packages.
+The project embeds Servo (consumed from the crates.io release, MPL-2.0) and
+its crates will link against it. Servo's own policy — recorded in its
+workspace manifest — is MPL-2.0 for all published packages.
 
 ## Decision
 

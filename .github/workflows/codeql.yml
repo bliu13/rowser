@@ -1,0 +1,101 @@
+---
+# CodeQL analysis for the Rust codebase.
+#
+# The repo ruleset gates merges on Code Scanning results (CodeQL, errors
+# threshold). Without a workflow producing those results, every PR waits
+# forever for scan data that never arrives. This workflow fills that gap.
+#
+# Runs on pull requests (the gate), on pushes to main (the Security-tab
+# baseline the codeql-action warns about without it), and on a weekly
+# schedule (drift detection: new queries flag old code). Push runs to
+# feature branches are deliberately omitted — the PR run is what the
+# ruleset consumes, and burning compute on every push to a branch nobody
+# is reviewing matches the MegaLinter cost note (ADR-0007).
+#
+# Language: Rust only. The repo is Rust-dominant; Shell is not analyzed.
+#
+# Rust is extractor-only: CodeQL's Rust extractor analyzes source directly and
+# declares no build modes, so `build-mode: none` is the only valid value and
+# there is no compile step here (see the init step below).
+
+name: CodeQL
+
+"on":
+  pull_request:
+    branches: [main]
+    paths:
+      - "**.rs"
+      - "**.toml"
+      - "Cargo.lock"
+      - ".github/workflows/codeql.yml"
+  push:
+    # main only: keeps the Security tab populated with default-branch
+    # alerts. Feature-branch pushes are deliberately excluded (see above).
+    branches: [main]
+    paths:
+      - "**.rs"
+      - "**.toml"
+      - "Cargo.lock"
+      - ".github/workflows/codeql.yml"
+  schedule:
+    # Weekly, Monday 06:17 UTC: off-peak, and offset from the hour so the
+    # run does not collide with other scheduled jobs.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      # CodeQL uploads SARIF results, which require security-events: write.
+      security-events: write
+      # Contents read: the checkout. Nothing else is needed.
+      contents: read
+      # Actions read: the workflow's own metadata.
+      actions: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust]
+
+    steps:
+      # Shallow clone: CodeQL analyzes the checked-out tree, not history.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # SHA-pinned per the repo convention (ADR-0007): every `uses:` is an
+      # immutable commit SHA with the version as a trailing comment, which is
+      # also what lets Dependabot bump the pin.
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          # Extractor-only mode: the Rust extractor analyzes source directly
+          # and its manifest (github/codeql, rust/codeql-extractor.yml)
+          # declares build_modes: [none], so compilation-based modes are
+          # rejected with a fatal error and `none` is the only valid value.
+          build-mode: none
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
+          # Keep the CodeQL database in the Actions cache. It costs a few
+          # extra seconds per run but makes every later run incremental
+          # (the action re-indexes only what changed); the default is to
+          # skip the upload entirely, which forces a full re-scan each time.
+          upload-database: true

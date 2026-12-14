@@ -15,6 +15,9 @@ browser-sandbox = { workspace = true }
 browser-engine-servo = { workspace = true }
 # Facade only: the backend (env_logger) is installed by the binary.
 log = { workspace = true }
+# Transport for the shell <-> engine seam; same channel type the engine
+# adapter hands the shell (ADR-0005).
+crossbeam-channel = { workspace = true }
 
 # UI toolkit for the shell frontend. Elm-inspired, pure-functional: the
 # shell owns a `Shell` (broker state) and iced renders/messages around it.

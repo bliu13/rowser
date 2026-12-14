@@ -27,12 +27,22 @@ layer between shell, broker, and engine:
 ## Decision
 
 - **Threads + typed channels now.** The engine adapter runs on a worker
-  thread; shell and broker communicate through `std::sync::mpsc` endpoints
+  thread; shell and broker communicate through `crossbeam-channel` endpoints
   shaped by the protocol contract. When split-process mode lands, the same
   endpoints carry real IPC — the topology is invisible to callers.
+- **crossbeam-channel, not `std::sync::mpsc`.** Both are std-shaped typed
+  channels, but crossbeam adds `select!`, which the real Servo adapter needs
+  to multiplex broker commands with Servo's event-loop waker on one thread
+  without polling. `std::sync::mpsc` cannot select; `crossbeam-channel` can,
+  and its `Sender`/`Receiver` are `Send + Sync`, so the same endpoint type
+  works across threads today and over real IPC later. The version mirrors
+  Servo's workspace so cargo unifies to one copy.
 - **No async runtime.** Reconsider only if a genuinely I/O-bound workload
   appears in _our_ crates (not Servo's network stack, which is the engine's
-  business).
+  business). Servo's own API is single-threaded (`Rc`-bound, no `Send`), so
+  wrapping its event loop in a future would add an executor to contain
+  non-async code while fighting the `Rc` bound — strictly worse than the
+  dedicated worker thread + `select!` the adapter uses.
 - **No rayon in our crates.** Parallel render stages (layout, paint, decode)
   belong inside Servo's components, which already use rayon. Our layer stays
   sequential bookkeeping; a second thread pool here would be dead weight.
@@ -58,7 +68,9 @@ place cross-boundary data is defined.
 **Negative:** per-event latency is channel latency rather than a tuned work
 queue — acceptable at browser scale, where frame pacing dominates. The
 bounded queue adds a drop policy that must be revisited if real rendering
-produces event rates the capacity cannot absorb.
+produces event rates the capacity cannot absorb. The crossbeam dependency is
+one more crate than `std::sync::mpsc` would need, but it buys `select!`
+multiplexing that the real adapter requires and that no std channel offers.
 
 ## Reconsideration triggers
 

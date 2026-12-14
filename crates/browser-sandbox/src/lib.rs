@@ -10,6 +10,7 @@
 use browser_config::{FeatureConfig, keys};
 use browser_platform::{Platform, platform};
 use browser_protocol::{Event, Request};
+use url::Url;
 
 /// Machine key of the strict-validation toggle, referenced from the
 /// centralized key table in `browser-config` so it cannot drift from the
@@ -41,6 +42,35 @@ pub fn validate_request(request: &Request, known_views: impl Fn(browser_protocol
       }
       true
     }
+  }
+}
+
+/// Largest accepted dimension for a [`Bounds`] arriving from content.
+/// 16,384 px covers any plausible display or tiled-render surface while
+/// keeping allocations derived from untrusted sizes within sane limits.
+///
+/// A URL string larger than [`Limits::max_string`] is hostile by the same
+/// rule the event path uses: it is capped, not parsed.
+///
+/// Acceptance rules (fail-closed, deliberately narrower than `Url::parse`):
+/// - the string must parse as an absolute URL;
+/// - the scheme must be `http` or `https` — `file:`, `data:`, `javascript:`,
+///   and `about:` are refused at the broker even though the engine could
+///   load them, because a URL arriving from a driver or a UI text field is
+///   untrusted input, and local-file access must be an explicit, separate
+///   decision (see the threat model), never an accident of typing.
+///
+/// Note: this validates the *source* of the URL (what the broker is asked
+/// to load), not content-derived strings (what the engine reports back);
+/// reported URLs pass [`validate_event`]'s size/id checks instead.
+pub fn validate_navigable_url(url: &str) -> bool {
+  // Size first: never parse a string the event path would have dropped.
+  if (url.len() as u64) > LIMITS.max_string {
+    return false;
+  }
+  match Url::parse(url) {
+    Ok(parsed) => matches!(parsed.scheme(), "http" | "https"),
+    Err(_) => false,
   }
 }
 
@@ -384,6 +414,46 @@ mod tests {
       },
       |_| true
     ));
+  }
+
+  /// Web URLs are navigable; everything else is refused at the broker even
+  /// though the engine could load it. Fail-closed: a URL arriving from a
+  /// driver or a UI text field is untrusted input.
+  #[test]
+  fn navigable_urls_accept_only_http_and_https() {
+    assert!(validate_navigable_url("https://example.com"));
+    assert!(validate_navigable_url("http://example.com/path?q=1#f"));
+    // Opaque/local schemes: refused, not merely unparseable.
+    assert!(!validate_navigable_url("file:///etc/passwd"));
+    assert!(!validate_navigable_url("data:text/html,<script>alert(1)</script>"));
+    assert!(!validate_navigable_url("javascript:alert(1)"));
+    assert!(!validate_navigable_url("about:config"));
+    assert!(!validate_navigable_url("chrome://settings"));
+    // Not a URL at all.
+    assert!(!validate_navigable_url("not a url"));
+    assert!(!validate_navigable_url(""));
+  }
+
+  /// The URL cap is the same ceiling the event path uses, applied before
+  /// parsing: a hostile-sized string is dropped, never parsed.
+  #[test]
+  fn navigable_url_cap_matches_event_limits() {
+    let huge = format!("https://example.com/{}", "a".repeat((LIMITS.max_string + 1) as usize));
+    assert!(!validate_navigable_url(&huge));
+    // At the cap (but valid shape) it is still judged on scheme, not size.
+    let at_cap = format!("https://example.com/{}", "a".repeat((LIMITS.max_string - 20) as usize));
+    assert!(validate_navigable_url(&at_cap));
+  }
+
+  /// Userinfo and odd-but-legal forms still count as http(s); pin the
+  /// boundary so a future tightening is deliberate.
+  #[test]
+  fn navigable_url_accepts_standard_form_variants() {
+    assert!(validate_navigable_url("HTTPS://EXAMPLE.COM"));
+    assert!(validate_navigable_url("https://user:pass@example.com/"));
+    assert!(validate_navigable_url("https://example.com:8443/x"));
+    // A relative reference has no scheme: refused.
+    assert!(!validate_navigable_url("/relative/path"));
   }
 
   #[test]

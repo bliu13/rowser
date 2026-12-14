@@ -14,7 +14,7 @@ channel beside the security architecture. Three forces shape the answer:
     channels. A second control surface (a bespoke RPC layer, or an
     LLM-specific API) would be a new hostile-input boundary with no
     validation story.
-2. **The engine already ships a WebDriver server.** Servo's vendored tree
+2. **The engine already ships a WebDriver server.** Servo's published tree
     includes `webdriver_server` and servoshell-side embedder glue
     (`ports/servoshell/webdriver.rs`, the `webdriver` protocol handler),
     and Servo runs WPT against it. Standard WebDriver tooling therefore
@@ -22,7 +22,7 @@ channel beside the security architecture. Three forces shape the answer:
     test harnesses (including the ones LLM agents already speak) need no
     rowser-specific invention.
 3. **Automation is privileged, not neutral.** A driver that can navigate,
-    read page state, inject input, and screenshot effectively *is* the user.
+    read page state, inject input, and screenshot effectively _is_ the user.
     It must inherit the permission broker, never bypass it, and never run
     unattended against a logged-in profile without an explicit, visible
     toggle.
@@ -37,7 +37,7 @@ channel beside the security architecture. Three forces shape the answer:
   inbound automation event passes `browser-sandbox` validation like any
   other content-derived data.
 - A driver-facing request type (`browser-protocol::Request`) is introduced
-  for actions that need a *response or state read* — today: screenshot
+  for actions that need a _response or state read_ — today: screenshot
   capture. Fire-and-forget actions (open, navigate, input) stay as plain
   `Command`s through the same seam. No parallel RPC protocol is created.
 

@@ -13,6 +13,10 @@ browser-config = { workspace = true }
 browser-platform = { workspace = true }
 # Facade only: the backend (env_logger) is installed by the binary.
 log = { workspace = true }
+# URL parsing for navigable-URL validation. Version mirrors Servo's
+# workspace (2.5) so cargo unifies to one copy when the `servo` feature
+# is enabled; it is a pure parser with no engine coupling.
+url = "2.5"
 
 [lints]
 workspace = true

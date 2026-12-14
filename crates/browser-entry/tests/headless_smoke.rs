@@ -17,8 +17,8 @@
 // shipped code. The workspace-wide lint stays on for libs (repo pattern).
 #![allow(clippy::expect_used)]
 
+use crossbeam_channel::{Receiver, Sender};
 use shell_iced::Shell;
-use std::sync::mpsc;
 
 /// The vertical slice, asserted end to end over the real seam: open a tab,
 /// let the stub engine echo it from its worker thread, and confirm the broker
@@ -27,7 +27,7 @@ use std::sync::mpsc;
 #[test]
 fn headless_session_opens_tab_and_completes() {
   let mut shell = Shell::new();
-  let id = shell.open_tab("https://example.com");
+  let id = shell.open_tab("https://example.com").expect("navigable URL opens");
   assert_eq!(id, 0, "the broker allocates view ids");
   for _ in 0..100 {
     shell.pump_events();
@@ -48,11 +48,11 @@ fn controlled_session(
   automation: bool,
 ) -> (
   Shell,
-  mpsc::Receiver<browser_protocol::Command>,
-  mpsc::Sender<browser_protocol::Event>,
+  Receiver<browser_protocol::Command>,
+  Sender<browser_protocol::Event>,
 ) {
-  let (to_engine, command_rx) = mpsc::channel();
-  let (event_tx, from_engine) = mpsc::channel();
+  let (to_engine, command_rx) = crossbeam_channel::unbounded();
+  let (event_tx, from_engine) = crossbeam_channel::unbounded();
   let mut state = browser_core::BrowserState::default();
   assert!(
     state
@@ -74,7 +74,7 @@ fn automation_enabled_session_drives_tabs_end_to_end() {
   let (mut shell, command_rx, event_tx) = controlled_session(true);
 
   // Open a tab: the broker allocates the id and forwards CreateView.
-  let id = shell.open_tab("https://first.example");
+  let id = shell.open_tab("https://first.example").expect("navigable URL opens");
   match command_rx.recv().expect("create command") {
     browser_protocol::Command::CreateView {
       id: cmd_id,
@@ -175,4 +175,24 @@ fn headless_session_refuses_driver_requests_by_default() {
     !browser_sandbox::automation_enabled(&config),
     "gate must refuse regardless of request shape"
   );
+}
+
+/// The real `main()` dispatch, exercised as a subprocess: the headless flag
+/// selects the text mode, the session runs, and the binary exits 0. This is
+/// the only honest way to cover process-level wiring (env-var reading,
+/// logging init, exit codes) without touching the test process's own env.
+#[test]
+fn headless_binary_runs_and_exits_zero() {
+  let output = std::process::Command::new(env!("CARGO_BIN_EXE_rowser"))
+    .arg("--headless")
+    .env("ROWSER_HEADLESS", "1")
+    .output()
+    .expect("run the browser binary");
+  assert!(
+    output.status.success(),
+    "headless run failed: {}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  assert!(stdout.contains("opened tab"), "startup report missing: {stdout}");
 }

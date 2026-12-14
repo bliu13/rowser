@@ -17,7 +17,9 @@ echo "== tests (host) =="
 cargo test --workspace
 
 echo "== format (rustfmt must stay clean, matching CI) =="
-cargo fmt --all -- --check
+# No `--all`: it also formats dependencies outside the workspace. Plain
+# `cargo fmt` covers every workspace member regardless.
+cargo fmt -- --check
 
 echo "== clippy (must stay warning-free, matching CI) =="
 cargo clippy --workspace --all-targets -- -D warnings -D clippy::incompatible_msrv

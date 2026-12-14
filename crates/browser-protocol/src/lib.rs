@@ -24,6 +24,17 @@ pub enum Command {
     id: ViewId,
     url: String,
   },
+  /// History step: load the previous entry in the view's session history.
+  /// Carries no URL — content keeps its own session history, so the broker
+  /// cannot know whether a step exists; the engine decides (and emits
+  /// nothing when there is nothing to step through).
+  GoBack {
+    id: ViewId,
+  },
+  /// History step: load the next entry. See [`Command::GoBack`].
+  GoForward {
+    id: ViewId,
+  },
   Resize {
     id: ViewId,
     bounds: Bounds,
@@ -107,6 +118,23 @@ pub struct Bounds {
 /// 16,384 px covers any plausible display or tiled-render surface while
 /// keeping allocations derived from untrusted sizes within sane limits.
 pub const MAX_DIMENSION: u32 = 16_384;
+
+/// Default view size before the shell window manager measures the real
+/// surface: a 16:9 720p size, the same default most browsers open new
+/// windows at. Shared by every caller (broker, engine adapter) so a view
+/// created without an explicit resize matches the size the broker expects;
+/// one definition, no drift.
+pub const DEFAULT_VIEW_WIDTH: u32 = 1280;
+pub const DEFAULT_VIEW_HEIGHT: u32 = 720;
+
+/// The [`Bounds`] a newly opened view starts with, before the window
+/// manager measures the real surface.
+pub const DEFAULT_BOUNDS: Bounds = Bounds {
+  x: 0,
+  y: 0,
+  width: DEFAULT_VIEW_WIDTH,
+  height: DEFAULT_VIEW_HEIGHT,
+};
 
 impl Bounds {
   /// Bounds arriving from content are untrusted: reject absurd dimensions

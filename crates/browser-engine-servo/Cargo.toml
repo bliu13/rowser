@@ -8,11 +8,87 @@ license = "MPL-2.0"
 # crate would name a capability it does not implement.
 publish = false
 
+[features]
+# Real Servo integration. Off by default so the stub engine, the 12-target
+# cross matrix, and day-to-day iteration never pay for the Servo build;
+# enable with `--features servo` (or `cargo build -p browser-engine-servo
+# --features servo`) when the adapter is being worked on or verified.
+#
+# `bundled` gives Servo its own freetype + baked-in resources so rendering
+# does not depend on system font libraries being present (same choice as
+# servoshell's portable builds).
+#
+# `harfrust` is Servo's pure-Rust text-shaping backend. It is one of
+# Servo's *default* features and servo-fonts refuses to compile without a
+# shaping backend ('harfrust' or 'harfbuzz'), so it must stay on even
+# though we opt out of Servo's other defaults.
+#
+# `aws-lc-rs` is Servo's default Rustls crypto provider; dropping it would
+# break every `https://` load (the proof-of-life URL is https), so it stays
+# on explicitly even though we opt out of Servo's other defaults.
+servo = [
+  "dep:servo",
+  "dep:url",
+  "dep:dpi",
+  "dep:rustls",
+  "dep:tempfile",
+  "servo/bundled",
+  "servo/harfrust",
+  "servo/aws-lc-rs",
+]
+
 [dependencies]
 browser-protocol = { workspace = true }
 browser-config = { workspace = true }
 # Facade only: the backend (env_logger) is installed by the binary.
 log = { workspace = true }
+
+# Transport for the shell <-> engine seam (ADR-0005): non-optional, because
+# both the stub and the real adapter speak crossbeam (the adapter's `select!`
+# multiplexing needs it). Versions mirror the Servo release's workspace so
+# cargo unifies to one copy of each.
+crossbeam-channel = { workspace = true }
+
+# `js_jit` is deliberately off for now. mozjs_sys falls back to building
+# SpiderMonkey from source, which is slow, but it keeps the toolchain and
+# memory footprint down while the engine is still being stood up. Turn it on
+# once we are actually browsing pages and runtime speed matters more than
+# build time.
+#
+# Servo-facing deps, all behind the `servo` feature so the stub and the
+# cross-target matrix never see them. Versions mirror the Servo release's
+# workspace so cargo unifies to one copy of each.
+url = { version = "2.5", optional = true }
+# `PhysicalSize` for view sizes. Servo's own rendering APIs take this type
+# (paint-api re-exports it from `dpi`), and Servo depends on the same crate,
+# so the types unify. Depending on `dpi` directly — instead of winit, which
+# re-exports it — keeps the whole windowing/X11 stack out of the engine.
+dpi = { version = "0.1", optional = true }
+# Install rustls' default crypto provider (aws-lc-rs) before Servo starts.
+# Servo expects the embedder to do this and only warns when it is missing;
+# installing it ourselves matches what Servo's own example does and keeps
+# https loads off the fallback path. Versions mirror Servo's own deps so
+# cargo unifies to one copy.
+rustls = { version = "0.23", optional = true, default-features = false, features = [
+  "aws-lc-rs",
+  "std",
+  "tls12",
+] }
+# A real profile directory for the headless session: cookies, HSTS, cache,
+# and localStorage persist there instead of landing in a fresh temp dir on
+# every run. Servo's storage falls back to an unmanaged temp dir when no
+# config dir is given; versions mirror Servo's own dep.
+tempfile = { version = "3", optional = true }
+
+# Real engine, from the crates.io release (published by the Servo project
+# with every release). default-features = false: skip
+# devtools/js_jit/clipboard defaults we do not need for a navigation-first
+# adapter; multiprocess, harfrust, and aws-lc-rs stay on (see the `servo`
+# feature above). multiprocess lets content run in its own process (the
+# split-process story, ADR-0001).
+servo = { version = "0.9", optional = true, default-features = false, features = [
+  "multiprocess",
+] }
 
 [lints]
 workspace = true

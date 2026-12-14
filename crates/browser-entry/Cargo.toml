@@ -12,6 +12,12 @@ publish = false
 name = "rowser"
 path = "src/main.rs"
 
+[features]
+# Pass-through for the real engine: `cargo run --features servo` builds the
+# Servo adapter and enables `--servo-url`. Off by default so day-to-day
+# builds and the cross-target matrix never pay for the Servo build.
+servo = ["browser-engine-servo/servo"]
+
 [dependencies]
 browser-protocol = { workspace = true }
 browser-config = { workspace = true }
@@ -23,6 +29,10 @@ shell-iced = { workspace = true }
 # library crates stay facade-only (`log` macros, no backend).
 log = { workspace = true }
 env_logger = { workspace = true }
+# The headless `--servo-url` path waits on engine events with a deadline;
+# the smoke test constructs shells over the same channel type (ADR-0005).
+# Dev + lib: deps are available to tests too, so one entry covers both.
+crossbeam-channel = { workspace = true }
 
 [lints]
 workspace = true

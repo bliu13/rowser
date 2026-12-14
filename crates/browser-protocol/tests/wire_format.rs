@@ -37,6 +37,8 @@ mod tests {
         id: 0,
         url: String::new(),
       },
+      Command::GoBack { id: u64::MAX },
+      Command::GoForward { id: u64::MAX },
     ];
     for cmd in cmds {
       let json = serde_json::to_string(&cmd).expect("serialize");

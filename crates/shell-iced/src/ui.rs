@@ -55,7 +55,13 @@ pub enum Message {
   /// The user edited the address bar.
   AddressChanged(String),
   /// The user pressed Enter or clicked Go in the address bar.
+  /// Navigates the selected tab when there is one, opens a new tab otherwise.
   Navigate,
+  /// The user clicked ← in the toolbar: step back through the selected
+  /// tab's session history.
+  GoBack,
+  /// The user clicked → in the toolbar: step forward. See [`Message::GoBack`].
+  GoForward,
   /// The user clicked a tab in the tab strip.
   SelectTab(ViewId),
   /// The user clicked the close button on a tab.
@@ -86,8 +92,11 @@ impl App {
   }
 
   fn new_tab(&mut self, url: &str) {
-    let id = self.shell.open_tab(url);
-    self.select(id);
+    // Refused URLs never reach the engine; the tab set and selection are
+    // untouched (fail-closed, same validation as `navigate`).
+    if let Some(id) = self.shell.open_tab(url) {
+      self.select(id);
+    }
   }
 
   /// Close a tab and move selection to a surviving neighbour (or none).
@@ -139,7 +148,20 @@ impl App {
       Message::Navigate => {
         let url = self.address.trim().to_string();
         if !url.is_empty() {
-          self.new_tab(&url);
+          match self.selected {
+            Some(id) if self.shell.navigate(id, &url) => {}
+            _ => self.new_tab(&url),
+          }
+        }
+      }
+      Message::GoBack => {
+        if let Some(id) = self.selected {
+          self.shell.go_back(id);
+        }
+      }
+      Message::GoForward => {
+        if let Some(id) = self.selected {
+          self.shell.go_forward(id);
         }
       }
       Message::SelectTab(id) => self.select(id),
@@ -229,8 +251,8 @@ impl App {
   /// remaining width; the menu sits at the right edge.
   fn toolbar(&self) -> Row<'_, Message> {
     row![
-      button(text(glyphs::BACK)).on_press(Message::Navigate),
-      button(text(glyphs::FORWARD)).on_press(Message::Navigate),
+      button(text(glyphs::BACK)).on_press(Message::GoBack),
+      button(text(glyphs::FORWARD)).on_press(Message::GoForward),
       button(text(glyphs::RELOAD)).on_press(Message::Navigate),
       text_input(ADDRESS_PLACEHOLDER, &self.address)
         .on_input(Message::AddressChanged)
@@ -377,14 +399,21 @@ mod tests {
     let _ = app.update(msg);
   }
 
-  /// Open two tabs with distinguishable URLs; returns their ids.
+  /// Open two tabs with distinguishable URLs; returns their ids. Tabs are
+  /// opened through the broker directly: with a tab selected, the address
+  /// bar navigates that tab in place (the whole point of the feature), so
+  /// typing two URLs no longer yields two tabs.
   fn open_two_tabs(app: &mut App) -> (ViewId, ViewId) {
-    send(app, Message::AddressChanged("https://first.example".into()));
-    send(app, Message::Navigate);
-    let first = app.selected.expect("first tab selected");
-    send(app, Message::AddressChanged("https://second.example".into()));
-    send(app, Message::Navigate);
-    let second = app.selected.expect("second tab selected");
+    let first = app
+      .shell
+      .open_tab("https://first.example")
+      .expect("navigable URL opens");
+    app.select(first);
+    let second = app
+      .shell
+      .open_tab("https://second.example")
+      .expect("navigable URL opens");
+    app.select(second);
     (first, second)
   }
 
@@ -416,6 +445,36 @@ mod tests {
     send(&mut app, Message::Navigate);
     assert!(app.shell.tab_urls().is_empty());
     assert_eq!(app.selected, None);
+  }
+
+  /// Navigating with a tab already selected must navigate that tab in
+  /// place — not open a second tab. The broker does not record the new URL
+  /// itself: that arrives as a `UrlChanged` event from the engine, so the
+  /// broker state keeps the pre-navigation URL.
+  #[test]
+  fn navigate_with_selected_tab_navigates_in_place() {
+    let mut app = App::default();
+    let (first, _second) = open_two_tabs(&mut app);
+    send(&mut app, Message::SelectTab(first));
+    send(&mut app, Message::AddressChanged("https://third.example".into()));
+    send(&mut app, Message::Navigate);
+    assert_eq!(app.shell.tab_urls().len(), 2);
+    assert_eq!(app.selected, Some(first));
+  }
+
+  /// Back/Forward with a selection are history steps, not new tabs; with no
+  /// selection they are ignored.
+  #[test]
+  fn back_and_forward_never_open_tabs() {
+    let mut app = App::default();
+    send(&mut app, Message::GoBack);
+    send(&mut app, Message::GoForward);
+    assert!(app.shell.tab_urls().is_empty());
+    let (_first, second) = open_two_tabs(&mut app);
+    send(&mut app, Message::GoBack);
+    send(&mut app, Message::GoForward);
+    assert_eq!(app.shell.tab_urls().len(), 2);
+    assert_eq!(app.selected, Some(second));
   }
 
   #[test]
@@ -477,12 +536,11 @@ mod tests {
   #[test]
   fn address_field_syncs_from_engine_events() {
     use browser_core::BrowserState;
-    use std::sync::mpsc;
 
     let mut state = BrowserState::default();
     state.new_tab("https://known.example".into());
-    let (events_tx, events_rx) = mpsc::channel();
-    let (shell_tx, _command_rx) = mpsc::channel();
+    let (events_tx, events_rx) = crossbeam_channel::unbounded();
+    let (shell_tx, _command_rx) = crossbeam_channel::unbounded();
     events_tx
       .send(browser_protocol::Event::UrlChanged {
         id: 0,
@@ -505,12 +563,11 @@ mod tests {
   #[test]
   fn permission_prompt_decision_flow() {
     use browser_core::BrowserState;
-    use std::sync::mpsc;
 
     let mut state = BrowserState::default();
     state.new_tab("https://known.example".into());
-    let (events_tx, events_rx) = mpsc::channel();
-    let (shell_tx, _command_rx) = mpsc::channel();
+    let (events_tx, events_rx) = crossbeam_channel::unbounded();
+    let (shell_tx, _command_rx) = crossbeam_channel::unbounded();
     events_tx
       .send(browser_protocol::Event::PermissionRequested {
         id: 0,
@@ -554,5 +611,49 @@ mod tests {
     let _ = app.view(); // selected-tab viewport
     send(&mut app, Message::EngineEvents);
     let _ = app.view();
+  }
+
+  /// Every permission renders a human-readable label in the prompt. Pin the
+  /// mapping so a new variant without a label is a compile error, not a
+  /// runtime blank.
+  #[test]
+  fn every_permission_has_a_label() {
+    let permissions = [
+      Permission::Geolocation,
+      Permission::ClipboardRead,
+      Permission::Camera,
+      Permission::Microphone,
+      Permission::Notifications,
+    ];
+    for permission in permissions {
+      assert!(!permission_label(permission).is_empty());
+    }
+  }
+
+  /// A tab strip with more than one tab renders the unselected branch of
+  /// `tab_button` too (the selected branch is covered by the selection
+  /// tests); this pins that both render without panicking.
+  #[test]
+  fn tab_strip_renders_selected_and_unselected_tabs() {
+    let mut app = App::default();
+    let (first, second) = open_two_tabs(&mut app);
+    send(&mut app, Message::SelectTab(first));
+    let _ = app.view(); // first selected, second not
+    send(&mut app, Message::SelectTab(second));
+    let _ = app.view(); // second selected, first not
+  }
+
+  /// Deciding a permission with no tab selected is a no-op, not a panic.
+  #[test]
+  fn decide_permission_with_no_selection_is_ignored() {
+    let mut app = App::default();
+    send(
+      &mut app,
+      Message::DecidePermission {
+        permission: Permission::Camera,
+        allow: true,
+      },
+    );
+    assert!(app.shell.tab_urls().is_empty());
   }
 }

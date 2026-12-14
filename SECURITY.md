@@ -19,9 +19,9 @@ In scope: the crates under `crates/`, the IPC contract
 (`browser-protocol`), sandbox validation (`browser-sandbox`), and the
 build/supply-chain configuration.
 
-Out of scope: Servo itself (vendored at `../servo/` — report upstream to
-the Servo project), and issues in deployment environments rowser merely
-detects (Flatpak, Snap, containers — report to those projects).
+Out of scope: Servo itself (consumed from the crates.io release — report
+upstream to the Servo project), and issues in deployment environments rowser
+merely detects (Flatpak, Snap, containers — report to those projects).
 
 ## Supported versions
 

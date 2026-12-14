@@ -10,20 +10,14 @@ pub mod ui;
 use browser_config::{FeatureConfig, FeatureRow};
 use browser_core::BrowserState;
 use browser_engine_servo::{SpawnMode, spawn, spawn_mode_for};
-use browser_protocol::{Bounds, Command};
-use std::sync::mpsc;
-
-/// Default initial view size for a newly opened tab, before the shell window
-/// manager measures the real surface. A 16:9 720p size is the same default
-/// most browsers open new windows at.
-const DEFAULT_VIEW_WIDTH: u32 = 1280;
-const DEFAULT_VIEW_HEIGHT: u32 = 720;
+use browser_protocol::{Command, DEFAULT_BOUNDS};
+use crossbeam_channel::{Receiver, Sender};
 
 #[derive(Debug)]
 pub struct Shell {
   state: BrowserState,
-  to_engine: mpsc::Sender<Command>,
-  from_engine: mpsc::Receiver<browser_protocol::Event>,
+  to_engine: Sender<Command>,
+  from_engine: Receiver<browser_protocol::Event>,
 }
 
 impl Shell {
@@ -53,8 +47,8 @@ impl Shell {
   #[doc(hidden)]
   pub fn with_channels(
     state: BrowserState,
-    to_engine: mpsc::Sender<Command>,
-    from_engine: mpsc::Receiver<browser_protocol::Event>,
+    to_engine: Sender<Command>,
+    from_engine: Receiver<browser_protocol::Event>,
   ) -> Self {
     Self {
       state,
@@ -130,19 +124,64 @@ impl Shell {
     }
   }
 
-  pub fn open_tab(&mut self, url: &str) -> browser_protocol::ViewId {
+  /// Open a tab for `url`. The URL is untrusted input (driver request, UI
+  /// text field): it is validated fail-closed and a non-navigable URL opens
+  /// nothing, so `about:config`/`file:`/`data:` can never reach the engine
+  /// by accident. Returns `None` when the URL was refused.
+  pub fn open_tab(&mut self, url: &str) -> Option<browser_protocol::ViewId> {
+    if !browser_sandbox::validate_navigable_url(url) {
+      log::warn!("refused to open a tab for a non-navigable URL");
+      return None;
+    }
     let id = self.state.new_tab(url.to_string());
     let _ = self.to_engine.send(Command::CreateView {
       id,
-      bounds: Bounds {
-        x: 0,
-        y: 0,
-        width: DEFAULT_VIEW_WIDTH,
-        height: DEFAULT_VIEW_HEIGHT,
-      },
+      bounds: DEFAULT_BOUNDS,
       url: url.to_string(),
     });
-    id
+    Some(id)
+  }
+
+  /// Navigate an existing tab in place, as a history entry of that tab's
+  /// session (the engine records it; the broker tracks no history itself).
+  /// The tab's URL is updated by the engine's `UrlChanged` event, not here.
+  /// Returns `false` for an unknown tab or a non-navigable URL (nothing
+  /// sent) — same fail-closed validation as [`Shell::open_tab`].
+  pub fn navigate(&mut self, id: browser_protocol::ViewId, url: &str) -> bool {
+    if !self.state.has_tab(id) {
+      return false;
+    }
+    if !browser_sandbox::validate_navigable_url(url) {
+      log::warn!("refused to navigate tab {id} to a non-navigable URL");
+      return false;
+    }
+    let _ = self.to_engine.send(Command::Navigate {
+      id,
+      url: url.to_string(),
+    });
+    true
+  }
+
+  /// Step one entry back/forward in the selected tab's engine history.
+  /// The broker keeps no history of its own — content owns the session —
+  /// so these are pure commands and the engine decides whether a step
+  /// exists; the resulting `UrlChanged` event updates the address bar like
+  /// any other navigation. Returns `false` for an unknown tab (nothing
+  /// sent).
+  pub fn go_back(&mut self, id: browser_protocol::ViewId) -> bool {
+    if !self.state.has_tab(id) {
+      return false;
+    }
+    let _ = self.to_engine.send(Command::GoBack { id });
+    true
+  }
+
+  pub fn go_forward(&mut self, id: browser_protocol::ViewId) -> bool {
+    if !self.state.has_tab(id) {
+      return false;
+    }
+    let _ = self.to_engine.send(Command::GoForward { id });
+    true
   }
 
   /// Close a tab and notify the engine so it can tear down the view.
@@ -153,6 +192,8 @@ impl Shell {
 
   /// Drain events ready this tick; a real shell composites on vsync instead.
   pub fn pump_events(&mut self) {
+    // Crossbeam's `try_recv` is std-shaped: `Ok(ev)` when ready, `Err(_)`
+    // when empty or disconnected (the pump stops either way).
     while let Ok(ev) = self.from_engine.try_recv() {
       let known = |id: browser_protocol::ViewId| self.state.has_tab(id);
       if !browser_sandbox::validate_event_configured(&ev, self.state.config(), known) {
@@ -239,7 +280,7 @@ mod tests {
   #[test]
   fn vertical_slice_opens_tab_and_receives_url() {
     let mut shell = Shell::new();
-    let id = shell.open_tab("https://example.com");
+    let id = shell.open_tab("https://example.com").expect("navigable URL opens");
     // The stub engine replies asynchronously from a worker thread; pump
     // until the expected state arrives rather than relying on a single tick.
     for _ in 0..100 {
@@ -256,7 +297,7 @@ mod tests {
   #[test]
   fn unknown_tab_events_are_dropped() {
     let mut shell = Shell::new();
-    shell.open_tab("https://example.com");
+    shell.open_tab("https://example.com").expect("navigable URL opens");
     // Nothing pushes a forged event into the channel in this stub, so
     // validate the gate directly: an id outside the broker's set is rejected.
     let forged = browser_protocol::Event::UrlChanged {
@@ -314,11 +355,11 @@ mod tests {
     assert_eq!(shell.spawn_mode(), SpawnMode::InProcess);
   }
 
-  fn shell_with_events(events: Vec<browser_protocol::Event>) -> (Shell, mpsc::Receiver<Command>) {
+  fn shell_with_events(events: Vec<browser_protocol::Event>) -> (Shell, Receiver<Command>) {
     // `events_tx` feeds the shell; `shell_tx` is what the shell sends to
     // the engine.
-    let (events_tx, events_rx) = mpsc::channel();
-    let (shell_tx, command_rx) = mpsc::channel();
+    let (events_tx, events_rx) = crossbeam_channel::unbounded();
+    let (shell_tx, command_rx) = crossbeam_channel::unbounded();
     for ev in events {
       events_tx.send(ev).expect("inject event");
     }
@@ -427,7 +468,7 @@ mod tests {
   #[test]
   fn open_tab_forwards_a_create_view_command() {
     let (mut shell, from_shell) = shell_with_events(vec![]);
-    let id = shell.open_tab("https://target.example");
+    let id = shell.open_tab("https://target.example").expect("navigable URL opens");
     match from_shell.recv().expect("command") {
       Command::CreateView {
         id: cmd_id,
@@ -437,7 +478,13 @@ mod tests {
         assert_eq!(cmd_id, id);
         assert_eq!(url, "https://target.example");
         assert!(bounds.is_valid());
-        assert_eq!((bounds.width, bounds.height), (DEFAULT_VIEW_WIDTH, DEFAULT_VIEW_HEIGHT));
+        assert_eq!(
+          (bounds.width, bounds.height),
+          (
+            browser_protocol::DEFAULT_VIEW_WIDTH,
+            browser_protocol::DEFAULT_VIEW_HEIGHT
+          )
+        );
         assert_eq!(
           shell.state.tab(id).map(|t| t.url.as_str()),
           Some("https://target.example")
@@ -447,12 +494,112 @@ mod tests {
     }
   }
 
+  /// Navigating an open tab sends a `Navigate` for that tab and leaves the
+  /// tab count unchanged — navigation is in place, not a new tab.
+  #[test]
+  fn navigate_forwards_navigate_command_for_known_tab() {
+    let (mut shell, from_shell) = shell_with_events(vec![]);
+    assert!(shell.navigate(0, "https://target.example"));
+    match from_shell.recv().expect("command") {
+      Command::Navigate { id, url } => {
+        assert_eq!(id, 0);
+        assert_eq!(url, "https://target.example");
+      }
+      other => panic!("unexpected command: {other:?}"),
+    }
+    assert_eq!(shell.tab_urls().len(), 1);
+  }
+
+  /// Navigation to an unknown tab is refused, not forwarded.
+  #[test]
+  fn navigate_to_unknown_tab_is_refused() {
+    let (mut shell, _from_shell) = shell_with_events(vec![]);
+    assert!(!shell.navigate(9_999, "https://evil.example"));
+  }
+
+  /// A refused (non-navigable) URL opens nothing: no tab, no id, and no
+  /// `CreateView` on the wire — the engine never learns of the attempt.
+  /// The address bar and any automation request are both untrusted inputs
+  /// here, so both entry points must fail closed.
+  #[test]
+  fn non_navigable_urls_open_nothing_and_send_no_command() {
+    for url in [
+      "file:///etc/passwd",
+      "data:text/html,<script>alert(1)</script>",
+      "javascript:alert(1)",
+      "about:config",
+      "chrome://settings",
+      "not a url",
+      "",
+    ] {
+      let (mut shell, from_shell) = shell_with_events(vec![]);
+      assert!(
+        shell.open_tab(url).is_none(),
+        "refused to open: {url:?} must not open a tab"
+      );
+      // The seeded tab is the only one: the refused URL added nothing.
+      assert_eq!(
+        shell.tab_urls(),
+        vec![(0, "https://known.example".to_string())],
+        "no tab added for {url:?}"
+      );
+      // The refused URL must never reach the engine channel.
+      assert!(from_shell.try_recv().is_err(), "no command for {url:?}");
+    }
+  }
+
+  /// Navigation to a refused URL is likewise fail-closed: no `Navigate`
+  /// command on the wire, the tab untouched, and the broker's tab set
+  /// unchanged.
+  #[test]
+  fn non_navigable_urls_navigate_nothing_and_send_no_command() {
+    for url in [
+      "file:///etc/passwd",
+      "data:text/html,<script>alert(1)</script>",
+      "javascript:alert(1)",
+      "about:config",
+      "",
+    ] {
+      let (mut shell, from_shell) = shell_with_events(vec![]);
+      assert!(
+        !shell.navigate(0, url),
+        "refused to navigate: {url:?} must not navigate"
+      );
+      // The tab still holds its original URL; nothing was sent.
+      assert_eq!(
+        shell.tab(0).map(|t| t.url.as_str()),
+        Some("https://known.example"),
+        "tab {url:?} must be untouched"
+      );
+      assert!(from_shell.try_recv().is_err(), "no command for {url:?}");
+    }
+  }
+
+  /// Back/Forward are pure history steps: one command each, for the
+  /// selected tab, and unknown tabs are refused without sending.
+  #[test]
+  fn history_steps_forward_step_commands() {
+    let (mut shell, from_shell) = shell_with_events(vec![]);
+    assert!(shell.go_back(0));
+    match from_shell.recv().expect("back command") {
+      Command::GoBack { id } => assert_eq!(id, 0),
+      other => panic!("unexpected command: {other:?}"),
+    }
+    assert!(shell.go_forward(0));
+    match from_shell.recv().expect("forward command") {
+      Command::GoForward { id } => assert_eq!(id, 0),
+      other => panic!("unexpected command: {other:?}"),
+    }
+    assert!(!shell.go_back(9_999));
+    assert!(!shell.go_forward(9_999));
+  }
+
   /// Closing a tab forgets it in the broker and tells the engine to tear
   /// the view down over the same channel.
   #[test]
   fn close_tab_forwards_close_view_command() {
     let (mut shell, from_shell) = shell_with_events(vec![]);
-    let id = shell.open_tab("https://target.example");
+    let id = shell.open_tab("https://target.example").expect("navigable URL opens");
     shell.close_tab(id);
     assert!(shell.state.tab(id).is_none());
     // First the CreateView from open_tab, then the CloseView from close_tab.

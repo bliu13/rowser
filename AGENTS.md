@@ -4,8 +4,9 @@ Guidance for AI coding agents working in this repository.
 
 ## What this is
 
-A security-conscious, modular browser built on Servo. Servo is vendored at
-`../servo/` — **do not build Servo** to validate this workspace.
+A security-conscious, modular browser built on Servo. Servo is consumed as
+the published crates.io release (`servo` 0.9) — **do not build Servo from
+source** to validate this workspace.
 Documentation is in `docs/` — start at [`docs/README.md`](docs/README.md)
 for the index (Diátaxis map + ADR list). Architecture rationale lives in
 [`docs/explanation/architecture.md`](docs/explanation/architecture.md).
@@ -38,7 +39,7 @@ crates/
   browser-platform/         # os/<name>.rs + arch/ behind the Platform trait
   browser-core/             # tabs, permission broker
   browser-sandbox/          # hostile-input validation, status reporting
-  browser-engine-servo/     # Servo adapter (stub; all future FFI lives here)
+  browser-engine-servo/     # Servo adapter: stub (default) + real engine behind the `servo` feature (src/servo_adapter.rs; all FFI lives here)
   shell-iced/               # presentation only; validates inbound events; design tokens in src/theme.rs
   browser-entry/            # thin binary entry point
 docs/                       # Diátaxis + C4 mermaid
@@ -84,9 +85,15 @@ back; every inbound event passes `browser-sandbox` validation.
 
 ## Current state
 
-- `browser-engine-servo` is a **stub that echoes navigation events**. The
-  vertical slice — shell → protocol → engine → shell — is wired and tested.
-  Nothing renders yet.
+- `browser-engine-servo` ships **two implementations behind one seam**: the
+  default stub (echoes navigation events; the vertical slice — shell →
+  protocol → engine → shell — is wired and tested) and the real Servo
+  adapter (`src/servo_adapter.rs`, behind the `servo` feature: the Servo
+  engine on a dedicated worker thread, `select!`-multiplexed broker commands
+  and event-loop waker, software rendering context). The `--servo-url <URL>`
+  headless flag drives the real engine end-to-end (open one page, wait for
+  the load to settle, report, exit) when built with `--features servo`.
+  Nothing renders in the iced UI yet; frame export is the next milestone.
 - Split-process mode is a **thread today**, not a real process. The wire
   format is already process-safe; the process split is the next milestone.
 - `sandbox.os_policy` is **declared but unenforced**. Platform modules
@@ -112,8 +119,14 @@ back; every inbound event passes `browser-sandbox` validation.
 - Automation (ADR-0006) is **declared and gated, not wired to a driver
   protocol**: the `automation.enabled` toggle (off by default, Security
   tier) and the `browser-protocol::Request` family exist and are validated;
-  WebDriver is the chosen standard (the vendored engine ships its server),
+  WebDriver is the chosen standard (the engine ships its server),
   and CDP-style control plus frame capture wait for the Servo adapter.
+- **URLs are validated fail-closed at the broker**: every URL the address
+  bar or automation path asks the broker to load passes
+  `browser-sandbox::validate_navigable_url` first — absolute `http`/`https`
+  only, size-capped, so `file:`/`data:`/`javascript:`/`about:` can never
+  reach the engine by accident (`Shell::open_tab` returns `None`,
+  `Shell::navigate` returns `false`, no command on the wire).
 
 ## Validation
 
@@ -122,6 +135,17 @@ Host-architecture loop (fast):
 ```sh
 ./scripts/test-local.sh
 ```
+
+The real Servo adapter is **off by default** so day-to-day builds and the
+cross-target matrix never pay for the Servo tree. To compile or test it:
+
+```sh
+cargo build -p browser-engine-servo --features servo   # ~2100 crates; slow
+cargo run -p browser-entry --features servo -- --servo-url https://example.com
+```
+
+Servo comes from crates.io; there is no local Servo tree to build. Build
+only the host architecture locally — cross targets are CI's job.
 
 Portability is CI's job (`.github/workflows/ci.yml`): the target matrix plus
 `cargo-deny`. The code must stay portable at all times — never add cfg-gated
@@ -139,7 +163,8 @@ ADR-0007). Rust linting is NOT duplicated there — clippy/fmt stay in the
 host-checks job. Dependabot (`.github/dependabot.yml`) handles dependency
 updates; PRs are labeled by path (`.github/labeler.yml`).
 
-Do **not** run `./mach build` in `../servo/` — it is a huge build and is not
+Do **not** build Servo from source — the crates.io release is what this
+workspace consumes, and building it locally is a huge build that is not
 needed.
 
 ## Pitfalls already hit (do not repeat)
