@@ -1,0 +1,287 @@
+//! Typed feature configuration for rowser.
+//!
+//! Every switch the browser ships is declared once, in [`Feature`], with a
+//! default, a risk tier, and a user-visible description. Nothing else in the
+//! workspace invents its own boolean: code asks the [`FeatureConfig`] whether a
+//! feature is on, and the UI renders the same declaration list. This keeps the
+//! settings screen and the enforcement path from drifting apart.
+//!
+//! Runtime toggles, not `cfg` flags. A browser that wants an `about:config`-style
+//! page cannot use compile-time features for anything a user may toggle, so
+//! features are resolved at runtime from a declared table. Compile-time Cargo
+//! features remain available for genuinely optional *dependencies*, but never
+//! for a user-facing switch.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// How much a feature can damage the user if they get it wrong. The UI sorts
+/// and groups by this, and high-risk changes are the ones worth confirming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RiskTier {
+  /// Cosmetic or performance-only; safe to flip.
+  Safe,
+  /// May break individual sites or change web-visible behavior.
+  Caution,
+  /// Weakens a security boundary. Off by default; UI should warn.
+  Security,
+}
+
+/// One user-visible switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Feature {
+  /// Stable machine key. Persisted in the config file; renaming is a
+  /// breaking change for existing user profiles.
+  pub key: &'static str,
+  /// Human label for the settings UI.
+  pub label: &'static str,
+  /// What the feature does, shown as help text.
+  pub description: &'static str,
+  pub tier: RiskTier,
+  /// Value used when the user has not expressed a preference.
+  pub default: bool,
+}
+
+/// Every feature rowser knows about. The single source of truth shared by
+/// enforcement code and the settings UI.
+pub const FEATURES: &[Feature] = &[
+  Feature {
+    key: "process.model.split",
+    label: "Separate content process",
+    description: "Run web content in a separate, reduced-privilege process \
+            instead of a thread. Stronger isolation; uses more memory.",
+    tier: RiskTier::Security,
+    default: true,
+  },
+  Feature {
+    key: "sandbox.os_policy",
+    label: "OS-level sandbox",
+    description: "Apply kernel sandbox policy (seccomp-bpf, namespaces, \
+            Landlock, Seatbelt, AppContainer) to content processes.",
+    tier: RiskTier::Security,
+    default: true,
+  },
+  Feature {
+    key: "sandbox.strict_validation",
+    label: "Strict content validation",
+    description: "Reject malformed or oversized messages from content \
+            processes. Disabling this weakens the broker's trust boundary.",
+    tier: RiskTier::Security,
+    default: true,
+  },
+  Feature {
+    key: "permissions.brokered",
+    label: "Brokered permissions",
+    description: "Route geolocation, camera, microphone, clipboard and \
+            notification grants through the broker instead of granting directly.",
+    tier: RiskTier::Security,
+    default: true,
+  },
+  Feature {
+    key: "network.http3",
+    label: "HTTP/3",
+    description: "Use QUIC/HTTP3 where available. Falls back to TCP on failure.",
+    tier: RiskTier::Caution,
+    default: true,
+  },
+  Feature {
+    key: "render.zero_copy",
+    label: "Zero-copy frame handoff",
+    description: "Share frames via GPU texture or shared memory instead of \
+            copying pixels across the process boundary.",
+    tier: RiskTier::Caution,
+    default: true,
+  },
+  Feature {
+    key: "experimental.web_platform",
+    label: "Experimental web platform features",
+    description: "Enable unfinished or in-flux web platform features. \
+            Expect sites to break.",
+    tier: RiskTier::Caution,
+    default: false,
+  },
+  Feature {
+    key: "automation.enabled",
+    label: "Browser automation",
+    description: "Let external drivers (test harnesses, LLM agents) \
+            control the browser through the typed protocol seam. A driver \
+            with this on can navigate, send input, and capture frames.",
+    tier: RiskTier::Security,
+    default: false,
+  },
+];
+
+/// Machine key of the automation toggle (ADR-0006). Enforcement code and the
+/// settings UI reference this constant instead of re-spelling the key.
+pub const AUTOMATION_ENABLED_KEY: &str = "automation.enabled";
+
+impl Feature {
+  /// Look up a declared feature by its machine key.
+  pub fn by_key(key: &str) -> Option<&'static Feature> {
+    FEATURES.iter().find(|f| f.key == key)
+  }
+}
+
+/// Resolved feature state: declared defaults overlaid with user overrides.
+///
+/// Unknown keys are retained rather than dropped, so a config file written by
+/// a newer build keeps its settings after being opened by an older one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureConfig {
+  #[serde(default)]
+  overrides: HashMap<String, bool>,
+}
+
+impl FeatureConfig {
+  /// Defaults only, with no user overrides.
+  pub fn with_defaults() -> Self {
+    Self::default()
+  }
+
+  /// Whether a feature is currently enabled.
+  ///
+  /// An unknown key resolves to `false`: an undeclared feature must not
+  /// silently turn itself on.
+  pub fn is_enabled(&self, key: &str) -> bool {
+    match (self.overrides.get(key), Feature::by_key(key)) {
+      (Some(&on), _) => on,
+      (None, Some(feature)) => feature.default,
+      (None, None) => false,
+    }
+  }
+
+  /// Override a feature. Returns `false` if the key is not declared, so the
+  /// UI cannot silently persist a typo'd setting.
+  pub fn set(&mut self, key: &str, enabled: bool) -> bool {
+    if Feature::by_key(key).is_none() {
+      return false;
+    }
+    self.overrides.insert(key.to_owned(), enabled);
+    true
+  }
+
+  /// Drop any override, returning the user to shipped defaults.
+  pub fn reset(&mut self) {
+    self.overrides.clear();
+  }
+
+  /// Whether any override differs from the declared default. Drives the
+  /// "some settings customized" indicator in the UI.
+  pub fn is_customized(&self) -> bool {
+    self
+      .overrides
+      .iter()
+      .any(|(key, &value)| Feature::by_key(key).is_none_or(|f| f.default != value))
+  }
+
+  /// Rows for the settings UI, in tier order, with effective values.
+  pub fn rows(&self) -> Vec<FeatureRow> {
+    let mut rows: Vec<FeatureRow> = FEATURES
+      .iter()
+      .map(|feature| FeatureRow {
+        key: feature.key,
+        label: feature.label,
+        description: feature.description,
+        tier: feature.tier,
+        enabled: self.is_enabled(feature.key),
+        is_default: self.overrides.get(feature.key).is_none_or(|&v| v == feature.default),
+      })
+      .collect();
+    rows.sort_by(|a, b| a.tier.cmp(&b.tier).then(a.label.cmp(b.label)));
+    rows
+  }
+}
+
+/// A single rendered settings row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureRow {
+  pub key: &'static str,
+  pub label: &'static str,
+  pub description: &'static str,
+  pub tier: RiskTier,
+  pub enabled: bool,
+  /// Whether the current value is just the shipped default.
+  pub is_default: bool,
+}
+
+// Tests may expect(): a panic there is the failure signal, not a crash in
+// shipped code. The workspace-wide `expect_used` lint stays on for libs.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn unknown_keys_never_enable_a_feature() {
+    let config = FeatureConfig::with_defaults();
+    assert!(!config.is_enabled("no.such.feature"));
+  }
+
+  #[test]
+  fn undeclared_key_cannot_be_set() {
+    let mut config = FeatureConfig::with_defaults();
+    assert!(!config.set("no.such.feature", true));
+    assert!(!config.is_customized());
+  }
+
+  #[test]
+  fn override_beats_default_and_reset_restores_it() {
+    let mut config = FeatureConfig::with_defaults();
+    // split is on by default; turning it off is a real customization.
+    assert!(config.is_enabled("process.model.split"));
+    assert!(config.set("process.model.split", false));
+    assert!(!config.is_enabled("process.model.split"));
+    assert!(config.is_customized());
+
+    config.reset();
+    assert!(config.is_enabled("process.model.split"));
+    assert!(!config.is_customized());
+  }
+
+  #[test]
+  fn experimental_features_are_off_by_default() {
+    let config = FeatureConfig::with_defaults();
+    assert!(!config.is_enabled("experimental.web_platform"));
+  }
+
+  /// Keys must be unique: a duplicate would make `by_key` ambiguous and let
+  /// the UI show two rows for one setting.
+  #[test]
+  fn feature_keys_are_unique() {
+    let mut seen: Vec<&str> = Vec::new();
+    for feature in FEATURES {
+      assert!(!seen.contains(&feature.key), "duplicate feature key: {}", feature.key);
+      seen.push(feature.key);
+    }
+  }
+
+  /// Every declared default must be reachable through the resolver.
+  #[test]
+  fn rows_report_defaults_and_effective_values() {
+    let mut config = FeatureConfig::with_defaults();
+    let rows = config.rows();
+    assert_eq!(rows.len(), FEATURES.len());
+    assert!(rows.iter().all(|r| r.is_default));
+    // Sorted ascending by tier, so Security rows come last.
+    assert_eq!(rows.last().map(|r| r.tier), Some(RiskTier::Security));
+
+    config.set("experimental.web_platform", true);
+    let rows = config.rows();
+    let row = rows
+      .iter()
+      .find(|r| r.key == "experimental.web_platform")
+      .expect("row present");
+    assert!(row.enabled);
+    assert!(!row.is_default);
+  }
+
+  #[test]
+  fn overrides_survive_serialization() {
+    let mut config = FeatureConfig::with_defaults();
+    config.set("network.http3", false);
+    let json = serde_json::to_string(&config).expect("serialize");
+    let back: FeatureConfig = serde_json::from_str(&json).expect("deserialize");
+    assert!(!back.is_enabled("network.http3"));
+  }
+}

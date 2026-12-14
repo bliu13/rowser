@@ -1,0 +1,38 @@
+# MegaLinter configuration (ADR-0007).
+#
+# Scope: this repo is Rust + docs + config. Rust linting is deliberately NOT
+# duplicated here — clippy/fmt are enforced by the host-checks job with
+# stricter settings, and two sources of truth for one rule drift apart.
+# Full docs: https://megalinter.io/latest/config-file/
+
+# Linters to run. Everything else MegaLinter supports is disabled.
+# Values are descriptor keys; MegaLinter activates every linter of each
+# listed descriptor (e.g. BASH activates shellcheck + shfmt).
+ENABLE:
+  - BASH
+  - ACTION
+  - YAML
+  - MARKDOWN
+  - JSON
+  - EDITORCONFIG
+  - SPELL
+
+# Deliberately excluded, with reasons:
+#   RUST_CLIPPY / RUST_FMT  — already enforced by CI (host-checks), stricter here.
+#   COPYPASTE_JSCPD         — fires on deliberate validator test-matrix patterns.
+#   SPELL_CODESPELL         — cspell with a project dictionary fits browser
+#                             vocabulary better (WebDriver, compositor, ...).
+#   TOML                    — MegaLinter ships no TOML linter; cargo tooling
+#                             (fmt/clippy/deny) already covers manifests.
+
+# cspell: browser/Servo/Rust vocabulary that is not in default dictionaries.
+# The word list itself lives in .cspell.json (see ADR-0007).
+
+# Markdown: docs are Diataxis-organized; allow long lines in prose tables.
+# Configured via .markdownlint.json (markdownlint's own config file), which
+# MegaLinter picks up automatically — the old MARKDOWN_MARKDOWNLINT_RULES key
+# was never a valid MegaLinter variable.
+
+# Lint scope is controlled by the workflow: VALIDATE_ALL_CODEBASE is true, so
+# the whole tree is checked rather than just the PR diff. Nothing here
+# overrides it.

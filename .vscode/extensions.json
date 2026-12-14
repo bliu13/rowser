@@ -1,0 +1,6 @@
+{
+  // Recommended extensions for this workspace. rust-analyzer is the only
+  // hard requirement; the rest are quality-of-life.
+  "recommendations": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"],
+  "unwantedRecommendations": []
+}

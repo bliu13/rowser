@@ -1,0 +1,14 @@
+[package]
+name = "browser-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+description = "OS-specific capabilities behind one auditable interface."
+# Not published to crates.io; see browser-protocol for the rationale.
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

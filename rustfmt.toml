@@ -1,0 +1,17 @@
+# rustfmt configuration. Formatting stays close to rustfmt defaults so that
+# editor "format on save" and CI agree without configuration drift.
+#
+# Only stable options may appear here: unstable ones require a nightly
+# toolchain, which the stable-only rule forbids (see ADR-0002). Running
+# `cargo fmt` with an unstable option present is a hard error on stable.
+
+# Maximum width of a formatted line. Deliberately wider than the rustfmt
+# default of 100: 120 is a common community choice and keeps multi-argument
+# protocol signatures on one line. Existing sources were written to ~100;
+# rustfmt never expands short lines, so the tree converges gradually as code
+# is touched rather than being reflowed wholesale.
+max_width = 120
+
+# Two-space indent throughout. Stable option (hard_tabs + tab_spaces), so it
+# does not require nightly. Note this reflows every indented line in the tree.
+tab_spaces = 2

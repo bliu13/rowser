@@ -1,0 +1,18 @@
+[package]
+name = "browser-engine-servo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+# Not published to crates.io: the Servo adapter is still a stub, so a published
+# crate would name a capability it does not implement.
+publish = false
+
+[dependencies]
+browser-protocol = { workspace = true }
+browser-config = { workspace = true }
+# Facade only: the backend (env_logger) is installed by the binary.
+log = { workspace = true }
+
+[lints]
+workspace = true

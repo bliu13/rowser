@@ -1,0 +1,19 @@
+[package]
+name = "browser-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+# Not published to crates.io: the workspace ships as a browser, and this crate
+# is an internal IPC contract that will change shape as the Servo adapter lands.
+# Publishing it would freeze a v0.1 of an API nobody outside this repo uses.
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

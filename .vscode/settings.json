@@ -1,0 +1,17 @@
+{
+  // rust-analyzer: clippy on save matches the workspace standard
+  // (zero warnings required).
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.extraArgs": ["--workspace", "--all-targets"],
+  "editor.formatOnSave": true,
+  "editor.tabSize": 2,
+  "editor.rulers": [100],
+  // Exclude the vendored Servo tree from indexing/search: it is a reference,
+  // not part of this workspace's build.
+  "search.exclude": {
+    "../servo": true,
+  },
+  "files.watcherExclude": {
+    "../servo/**": true,
+  },
+}
