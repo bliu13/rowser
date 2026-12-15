@@ -147,16 +147,43 @@ impl Bounds {
   }
 }
 
+/// An input event destined for a view's page content. Like every protocol
+/// message the field types are fixed-width (String/u32/f64/u8/bool); the
+/// coordinates are CSS pixels in the view's page space, and events that
+/// land outside the rendered page never reach this layer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum InputEvent {
-  Key { code: u32, pressed: bool },
-  Pointer { x: f64, y: f64, button: u8 },
-  Scroll { delta_x: f64, delta_y: f64 },
+  /// A key state change. `key` is a keyboard-types key string: the single
+  /// character produced ("a", " ") or a named key ("Enter", "ArrowLeft").
+  /// `modifiers` carries keyboard-types bit flags (alt 0x1, control 0x8,
+  /// meta 0x40, shift 0x200); the receiver rebuilds its own bitflags from
+  /// them. `repeat` marks an auto-repeated key press.
+  Key {
+    key: String,
+    pressed: bool,
+    modifiers: u32,
+    repeat: bool,
+  },
+  /// A pointer button state change. `button`: 0 left, 1 middle, 2 right.
+  Pointer { x: f64, y: f64, button: u8, pressed: bool },
+  /// Pointer movement (hover). No button state: the page only tracks where
+  /// the pointer is.
+  PointerMoved { x: f64, y: f64 },
+  /// A wheel scroll at the page coordinate `(x, y)`. The deltas are in the
+  /// unit `lines` selects: `true` for line-based scrolling (the common
+  /// mouse wheel), `false` for pixel-based (trackpads).
+  Scroll {
+    x: f64,
+    y: f64,
+    delta_x: f64,
+    delta_y: f64,
+    lines: bool,
+  },
 }
 
 /// Zero-copy frame handoff descriptor. Platform-specific; the in-process
 /// fallback uses shared memory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FrameHandle {
   SharedMemory {
     name: String,
@@ -179,10 +206,59 @@ pub enum FrameHandle {
 ///
 /// Like every inbound message, requests are validated on receipt: a driver is
 /// untrusted by default, gated by the `automation.enabled` feature.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// **A request that needs an answer carries its own reply channel**
+/// (ADR-0006), following Servo's embedder pattern
+/// (`WebDriverCommandMsg::TakeScreenshot` and its siblings all take a
+/// oneshot sender). The channel *is* the correlation, so no request id or
+/// response-matching bookkeeping is needed, and the same shape works over
+/// threads and processes. The reply type is the payload; whether the answer
+/// was produced at all is carried by [`Reply`].
+#[derive(Debug)]
 pub enum Request {
   /// Capture the current frame of a view. The response is a [`FrameHandle`]
   /// descriptor, never raw pixels in-band (zero-copy rule applies to
   /// automation output too).
-  CaptureFrame { id: ViewId },
+  ///
+  /// The sender is the reply channel: the broker answers exactly once, with
+  /// [`Reply::Ok`] when a frame was described or [`Reply::Refused`]/
+  /// [`Reply::Unavailable`] otherwise. Drop it to abandon the request; the
+  /// broker's send then fails and nothing is reported to a driver that has
+  /// gone away.
+  CaptureFrame {
+    id: ViewId,
+    reply: crossbeam_channel::Sender<Reply<FrameHandle>>,
+  },
+}
+
+/// How a driver request ended. Absence is not an outcome (ADR-0006): a driver
+/// must be able to tell "you may not do this" from "there was nothing to do
+/// it to", and both are answers rather than a missing value.
+///
+/// Serializes because this is the half of a request that *does* travel: the
+/// channel carries the value, but its payload must still be a stable wire
+/// shape, so the encoding is pinned by the same tests as every other message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reply<T> {
+  /// The request was accepted and the answer is attached.
+  Ok(T),
+  /// Refused: the automation gate is off, or the request named a view the
+  /// broker never issued. Fail-closed, and logged sparsely — never with the
+  /// payload.
+  Refused,
+  /// Accepted, but nothing could be reported: for a capture, the view has not
+  /// painted a frame yet (still loading), or its frame was already captured.
+  /// Distinct from [`Reply::Refused`]: the driver was allowed to ask.
+  Unavailable,
+}
+
+impl Request {
+  /// The view this request names, for validation. Every request variant must
+  /// name a view the broker issued; a driver cannot address one it did not
+  /// create.
+  pub fn view_id(&self) -> ViewId {
+    match self {
+      Request::CaptureFrame { id, .. } => *id,
+    }
+  }
 }

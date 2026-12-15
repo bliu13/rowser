@@ -35,7 +35,7 @@ pub fn automation_enabled(config: &FeatureConfig) -> bool {
 /// accepting driver traffic.
 pub fn validate_request(request: &Request, known_views: impl Fn(browser_protocol::ViewId) -> bool) -> bool {
   match request {
-    Request::CaptureFrame { id } => {
+    Request::CaptureFrame { id, .. } => {
       if !known_views(*id) {
         log::warn!("dropped CaptureFrame for unknown view {id}");
         return false;
@@ -331,7 +331,11 @@ mod tests {
   /// regardless of any other setting (ADR-0006).
   #[test]
   fn requests_for_unknown_views_are_rejected() {
-    let req = Request::CaptureFrame { id: 9_999 };
+    let (reply_tx, _reply_rx) = crossbeam_channel::unbounded();
+    let req = Request::CaptureFrame {
+      id: 9_999,
+      reply: reply_tx,
+    };
     assert!(!validate_request(&req, |id| id == 1));
     assert!(validate_request(&req, |id| id == 9_999));
   }

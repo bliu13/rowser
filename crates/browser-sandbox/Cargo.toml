@@ -18,5 +18,10 @@ log = { workspace = true }
 # is enabled; it is a pure parser with no engine coupling.
 url = "2.5"
 
+[dev-dependencies]
+# Only to build the reply channel a driver request must carry (ADR-0006);
+# validation itself never touches the channel.
+crossbeam-channel = { workspace = true }
+
 [lints]
 workspace = true

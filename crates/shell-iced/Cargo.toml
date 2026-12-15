@@ -13,6 +13,9 @@ browser-config = { workspace = true }
 browser-core = { workspace = true }
 browser-sandbox = { workspace = true }
 browser-engine-servo = { workspace = true }
+# Process-wide frame store: the shell reads rendered pixels out of it when
+# an `Event::FrameReady` arrives (see the crate docs).
+browser-frames = { workspace = true }
 # Facade only: the backend (env_logger) is installed by the binary.
 log = { workspace = true }
 # Transport for the shell <-> engine seam; same channel type the engine
@@ -27,12 +30,26 @@ crossbeam-channel = { workspace = true }
 # Linux backend; x11 is kept for XWayland compat only. smol is the executor:
 # iced's thread-pool backend has no timer support, and the shell needs
 # `time::every` to poll engine events.
+#
+# `image-without-codecs` enables the `Image` widget and raw-RGBA handles
+# (the frame path) WITHOUT iced's full `image` feature: that would pull the
+# whole codec tree (png/webp/avif/...) through `image/default`, which the
+# frame store never needs — engine frames are already decoded RGBA and go
+# in as `Handle::from_rgba`, which the renderer consumes directly with no
+# decoder involved. This is the trimmed-feature-set rule applied to iced.
+#
+# `advanced` unlocks `iced::advanced` (the custom-widget surface): the page
+# viewport implements iced's `Widget` trait itself to map letterboxed mouse
+# coordinates back to page space. The feature is empty — no extra
+# dependencies, no build cost — it only makes that module visible.
 iced = { version = "0.14", default-features = false, features = [
   "tiny-skia",
   "crisp",
   "smol",
   "x11",
   "wayland",
+  "image-without-codecs",
+  "advanced",
 ] }
 
 [lints]

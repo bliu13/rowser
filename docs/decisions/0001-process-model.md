@@ -1,7 +1,6 @@
 # 1. Process model: single process now, split broker at the same boundary
 
-**Status:** accepted (split mode is a thread today; process split is the
-next milestone)
+**Status:** accepted (split mode is a thread today)
 
 ## Context
 
@@ -24,6 +23,20 @@ All three converged on the same shape: **one typed IPC contract between a
 privileged broker and untrusted content workers**, with the contract — not
 the process topology — being the stable boundary.
 
+Servo's embedder API has since stabilized around its own multiprocess mode,
+which settles how the real split gets built:
+
+- Servo ships `multiprocess` as a cargo feature gating its content-process
+  machinery (`UnprivilegedContent`, `spawn_multiprocess`, an `ipc-channel`
+  one-shot handshake, and process re-exec). The topology is a _runtime_
+  preference: `Opts::default()` sets `multiprocess: false`, and with it
+  false Servo skips its content-process path entirely.
+- Containment is already implemented where supported: Linux and macOS
+  profiles built on `gaol`; unsupported platforms (Windows, Android, iOS,
+  every ARM/RISC-V target) hard-exit rather than run unsandboxed content.
+- Multiprocess mode is selected inside Servo's own process management, not
+  through the embedder boundary our adapter occupies.
+
 ## Decision
 
 1. Build the **single-process and split shapes on top of the same
@@ -36,22 +49,42 @@ the process topology — being the stable boundary.
 3. Real process split + kernel sandbox enforcement (seccomp/Landlock on
     Linux, Capsicum on FreeBSD, pledge/unveil on OpenBSD) lands behind the
     `process.model.split` and `sandbox.os_policy` feature flags.
+4. The real split **integrates Servo's own multiprocess mode rather than
+    hand-rolling a parallel one**: enable the cargo feature _and_ its
+    runtime preference (the feature alone leaves content in-process), wire
+    our protocol seam to Servo's process manager, and mirror its containment
+    support matrix — `sandbox.os_policy` reports what Servo actually
+    contains per platform, never a broader claim. A hand-rolled split would
+    duplicate `ipc-channel` plumbing, process re-exec, and sandbox profiles
+    that Servo already maintains, and would drift from upstream as Servo
+    evolves.
 
 ## Consequences
 
 **Positive:** the vertical slice (shell → protocol → engine → shell) is
 testable now; the contract is proven before any process boundary depends on
 it; aligning with Chromium/Servo/Firefox topology means future contributors
-and embedders recognize the shape.
+and embedders recognize the shape; integrating instead of hand-rolling means
+no duplicated IPC/sandbox work and a containment story maintained upstream.
 
 **Negative / costs:** a thread split gives false comfort if anyone mistakes
 it for containment — mitigated by the platform layer reporting honestly
 (`confine_at_spawn: false` today) and by documentation calling this out.
 Two spawn modes mean two code paths to keep tested; both are covered.
+Integration inherits Servo's platform support matrix: Windows and ARM
+targets get no sandboxed content process until upstream supports them, and
+our docs must say so plainly rather than implying parity. Enabling
+multiprocess also changes Servo's thread topology, which will require
+revisiting the adapter's `select!` event-loop multiplexing and the frame
+store's crossing strategy.
 
 ## Reconsideration triggers
 
 - When `browser-engine-servo` renders real pages, the thread mode must be
   replaced or the tradeoff re-argued with measured crash-containment data.
-- If Servo's embedding API stabilizes around its own process model, defer
-  to it rather than inventing a parallel one.
+- If Servo's multiprocess mode is removed or destabilizes upstream, the
+  hand-rolled split returns to the table with the argument above.
+- If our protocol seam proves unable to express Servo's process manager
+  messages (its `UnprivilegedContent` family is richer than our `Command`),
+  the seam grows a transport-specific layer rather than replacing the
+  contract.

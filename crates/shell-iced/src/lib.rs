@@ -7,35 +7,72 @@
 pub mod theme;
 pub mod ui;
 
-use browser_config::{FeatureConfig, FeatureRow};
+use browser_config::{AUTOMATION_ENABLED_KEY, FeatureConfig, FeatureRow};
 use browser_core::BrowserState;
 use browser_engine_servo::{SpawnMode, spawn, spawn_mode_for};
 use browser_protocol::{Command, DEFAULT_BOUNDS};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use std::collections::HashMap;
+
+/// A driver request's reply channel (ADR-0006). Named here because
+/// `Sender`/`Receiver` above already mean the engine's command/event
+/// channels.
+type ReplySender = crossbeam_channel::Sender<browser_protocol::Reply<browser_protocol::FrameHandle>>;
 
 #[derive(Debug)]
 pub struct Shell {
   state: BrowserState,
   to_engine: Sender<Command>,
   from_engine: Receiver<browser_protocol::Event>,
+  /// Latest frame per tab: the raw RGBA pixels plus dimensions, fetched
+  /// from the process-wide frame store when a `FrameReady` arrives. The
+  /// broker holds pixels only for display — the engine owns the canonical
+  /// store and evicts its own copies; this map is the shell's read cache.
+  frames: HashMap<browser_protocol::ViewId, browser_frames::Frame>,
+  /// The store descriptor of each tab's latest frame, kept alongside the
+  /// pixels so a driver capture (ADR-0006) can hand back a [`FrameHandle`]
+  /// instead of raw pixels. Consumed by the capture it answers, so a second
+  /// capture for the same frame gets nothing rather than a stale duplicate.
+  captured: HashMap<browser_protocol::ViewId, browser_protocol::FrameHandle>,
+  /// Per-tab generation counter, bumped whenever a new frame lands in
+  /// `frames`. Consumers cache rendered output against it (the UI viewport
+  /// does) so an unchanged frame is not rebuilt on every tick.
+  frame_versions: HashMap<browser_protocol::ViewId, u64>,
+  /// Whether the engine event channel has been seen disconnected. The pump
+  /// runs on a timer; without this latch a dead engine would be reported on
+  /// every tick instead of once.
+  engine_disconnected: bool,
 }
 
 impl Shell {
   pub fn new() -> Self {
-    Self::with_config(FeatureConfig::with_defaults())
+    Self::with_config(FeatureConfig::with_defaults(), None)
   }
 
   /// Build a shell honouring an explicit feature configuration.
-  pub fn with_config(config: FeatureConfig) -> Self {
+  ///
+  /// `webdriver_port`, when `Some`, hosts Servo's WebDriver HTTP server on
+  /// that port for the session (ADR-0006) and declares `automation.enabled`
+  /// on, so the reported posture always reflects the running session.
+  pub fn with_config(config: FeatureConfig, webdriver_port: Option<u16>) -> Self {
     let mut state = BrowserState::default();
     *state.config_mut() = config;
+    if webdriver_port.is_some() {
+      // A running driver server makes automation a live capability: declare
+      // it on so reports and the settings screen cannot understate it.
+      state.config_mut().set(AUTOMATION_ENABLED_KEY, true);
+    }
     // Topology is chosen from config, not hardcoded, so the settings UI
     // can switch modes on next launch.
-    let (to_engine, from_engine) = spawn(spawn_mode_for(state.config()));
+    let (to_engine, from_engine) = spawn(spawn_mode_for(state.config()), webdriver_port);
     Self {
       state,
       to_engine,
       from_engine,
+      frames: HashMap::new(),
+      captured: HashMap::new(),
+      frame_versions: HashMap::new(),
+      engine_disconnected: false,
     }
   }
 
@@ -54,6 +91,10 @@ impl Shell {
       state,
       to_engine,
       from_engine,
+      frames: HashMap::new(),
+      captured: HashMap::new(),
+      frame_versions: HashMap::new(),
+      engine_disconnected: false,
     }
   }
 
@@ -72,6 +113,21 @@ impl Shell {
       .collect();
     tabs.sort_by_key(|(id, _)| *id);
     tabs
+  }
+
+  /// The latest rendered frame of a tab, if the engine has produced one.
+  /// The UI renders this in the viewport; `None` until the first
+  /// `FrameReady` arrives (the tab is still loading).
+  pub fn frame(&self, id: browser_protocol::ViewId) -> Option<&browser_frames::Frame> {
+    self.frames.get(&id)
+  }
+
+  /// How many times the engine has replaced a tab's displayed frame; zero
+  /// while no frame exists. Consumers cache rendered output against this
+  /// number (the UI viewport does) so polling with nothing new does not
+  /// rebuild what is already on screen.
+  pub fn frame_version(&self, id: browser_protocol::ViewId) -> u64 {
+    self.frame_versions.get(&id).copied().unwrap_or(0)
   }
 
   /// Settings-UI data: every declared feature with its effective value.
@@ -98,29 +154,109 @@ impl Shell {
   /// Fail-closed: when `automation.enabled` is off every request is refused,
   /// even one naming a valid tab — the driver is not allowed to drive at all.
   /// When on, the request passes the same hostile-input validation the event
-  /// path uses, then is dispatched to the engine over the same channel.
+  /// path uses, then is served from the state the broker already holds.
   ///
-  /// Returns `true` if the request was accepted (and forwarded), `false` if
-  /// it was refused by the feature gate or validation.
+  /// The answer goes to the request's own reply channel (ADR-0006), not to the
+  /// return value, so "refused" and "nothing to report" are distinct outcomes
+  /// rather than one `None`. Returns whether the request was *handled* — i.e.
+  /// an answer was delivered — which is false only when the driver abandoned
+  /// the request before it could be answered.
   pub fn handle_request(&mut self, request: browser_protocol::Request) -> bool {
+    // Both gates are answered without serving: refuse on the request itself.
     if !browser_sandbox::automation_enabled(self.state.config()) {
       // A refused driver is a security-relevant event, logged sparsely
       // and never with the payload.
       log::warn!("dropped driver request: automation disabled");
-      return false;
+      return self.refuse(request, browser_protocol::Reply::Refused);
     }
+    // Hostile-input validation lives in `browser-sandbox` and is tested
+    // there; reading the request by reference keeps its reply channel alive
+    // to be moved out when the request is answered.
     let known = |id: browser_protocol::ViewId| self.state.has_tab(id);
     if !browser_sandbox::validate_request(&request, known) {
-      return false;
+      return self.refuse(request, browser_protocol::Reply::Refused);
     }
-    // The engine adapter currently acts on commands only; the request
-    // family exists for responses/state reads (frame capture), whose
-    // transport lands with the Servo adapter.
     match request {
-      browser_protocol::Request::CaptureFrame { id } => {
-        log::debug!("driver requested frame capture for view {id}");
-        true
+      browser_protocol::Request::CaptureFrame { id, reply } => self.capture_frame(id, reply),
+    }
+  }
+
+  /// Serve a capture for a view the gate already admitted: describe the frame
+  /// the engine last announced for it.
+  ///
+  /// The descriptor names the frame store entry rather than carrying pixels,
+  /// so the same response works unchanged once the topology is a real process
+  /// split (ADR-0006). The handle is taken out of the shell's read cache and
+  /// given to the driver, which owns it until the next frame replaces it;
+  /// that is what makes a capture distinguishable from the frame still on
+  /// screen. A view with no frame yet (still loading, or a frame the store no
+  /// longer has) answers `Reply::Unavailable` — accepted, but nothing to
+  /// describe.
+  fn capture_frame(&mut self, id: browser_protocol::ViewId, reply: ReplySender) -> bool {
+    match self.captured.remove(&id) {
+      Some(handle) if Self::descriptor_resolvable(&handle) => {
+        log::debug!("served frame capture for view {id}");
+        self.answer(reply, browser_protocol::Reply::Ok(handle))
       }
+      // No descriptor, or one naming a store entry the engine has since
+      // evicted (it drops a view's previous frame on its next paint, and
+      // that can happen between this frame's announcement and the capture):
+      // both answer "nothing to describe" rather than hand back a
+      // descriptor the driver cannot open.
+      Some(_) => {
+        log::debug!("frame capture for view {id}: its frame was evicted before the capture");
+        self.answer(reply, browser_protocol::Reply::Unavailable)
+      }
+      None => {
+        log::debug!("frame capture for view {id}: no frame to describe");
+        self.answer(reply, browser_protocol::Reply::Unavailable)
+      }
+    }
+  }
+
+  /// Whether a frame descriptor still names something the driver can open:
+  /// a shared-memory name must resolve in the frame store; a GPU handle is
+  /// an opaque descriptor with no store entry to contradict it.
+  fn descriptor_resolvable(handle: &browser_protocol::FrameHandle) -> bool {
+    match handle {
+      browser_protocol::FrameHandle::SharedMemory { name, .. } => browser_frames::get(name).is_some(),
+      browser_protocol::FrameHandle::GpuTexture { .. } => true,
+    }
+  }
+
+  /// Refuse a request without serving it: take the reply channel from the
+  /// request itself and answer on it.
+  fn refuse(
+    &self,
+    request: browser_protocol::Request,
+    outcome: browser_protocol::Reply<browser_protocol::FrameHandle>,
+  ) -> bool {
+    match request {
+      browser_protocol::Request::CaptureFrame { reply, .. } => self.answer(reply, outcome),
+    }
+  }
+
+  /// Deliver an outcome, reporting (rather than panicking or hanging) when the
+  /// driver has abandoned the request. A failed send is not an error in our
+  /// state: the answer simply went nowhere.
+  fn answer(&self, reply: ReplySender, outcome: browser_protocol::Reply<browser_protocol::FrameHandle>) -> bool {
+    match reply.send(outcome) {
+      Ok(()) => true,
+      Err(_disconnected) => {
+        log::debug!("driver abandoned a request before it could be answered");
+        false
+      }
+    }
+  }
+
+  /// Send a command to the engine, reporting delivery failure instead of
+  /// dropping it silently. A dead engine (thread gone or panicked) must not
+  /// freeze the UI without a trace: every send site funnels through here so
+  /// the loss is visible in the log. Broker state still updates — the tab
+  /// exists whether or not the engine can render it.
+  fn send_command(&mut self, command: Command) {
+    if let Err(err) = self.to_engine.send(command) {
+      log::warn!("the engine is unreachable; dropped a command ({err})");
     }
   }
 
@@ -134,7 +270,7 @@ impl Shell {
       return None;
     }
     let id = self.state.new_tab(url.to_string());
-    let _ = self.to_engine.send(Command::CreateView {
+    self.send_command(Command::CreateView {
       id,
       bounds: DEFAULT_BOUNDS,
       url: url.to_string(),
@@ -155,7 +291,7 @@ impl Shell {
       log::warn!("refused to navigate tab {id} to a non-navigable URL");
       return false;
     }
-    let _ = self.to_engine.send(Command::Navigate {
+    self.send_command(Command::Navigate {
       id,
       url: url.to_string(),
     });
@@ -172,7 +308,7 @@ impl Shell {
     if !self.state.has_tab(id) {
       return false;
     }
-    let _ = self.to_engine.send(Command::GoBack { id });
+    self.send_command(Command::GoBack { id });
     true
   }
 
@@ -180,14 +316,30 @@ impl Shell {
     if !self.state.has_tab(id) {
       return false;
     }
-    let _ = self.to_engine.send(Command::GoForward { id });
+    self.send_command(Command::GoForward { id });
     true
+  }
+
+  /// Forward an input event (keyboard, pointer, scroll) to a tab's view.
+  /// Unknown tabs are dropped silently: the UI only sends events for the
+  /// view it is rendering, and a tab closed mid-gesture must not resurrect
+  /// a command for it.
+  pub fn send_input(&mut self, id: browser_protocol::ViewId, event: browser_protocol::InputEvent) {
+    if !self.state.has_tab(id) {
+      return;
+    }
+    self.send_command(Command::InputEvent { id, event });
   }
 
   /// Close a tab and notify the engine so it can tear down the view.
   pub fn close_tab(&mut self, id: browser_protocol::ViewId) {
     self.state.close_tab(id);
-    let _ = self.to_engine.send(Command::CloseView { id });
+    // Drop the tab's frame, capture descriptor, and frame generation: the
+    // view is gone and none of them may leak or outlive it.
+    self.frames.remove(&id);
+    self.captured.remove(&id);
+    self.frame_versions.remove(&id);
+    self.send_command(Command::CloseView { id });
   }
 
   /// Drain events ready this tick; a real shell composites on vsync instead.
@@ -221,11 +373,53 @@ impl Shell {
               .config()
               .is_enabled(browser_config::keys::BROKERED_PERMISSIONS)
           {
-            let _ = self.to_engine.send(Command::GrantPermission { id, permission });
+            self.send_command(Command::GrantPermission { id, permission });
+          }
+        }
+        browser_protocol::Event::FrameReady { id, handle } => {
+          // Validation already ensured the view is known and the handle is
+          // within size limits. Resolve the name against the frame store
+          // first: a name that is not there (engine bug, or a frame evicted
+          // before we got to it) is dropped rather than trusted, and the
+          // descriptor is remembered *only* if it resolved — a capture must
+          // never hand back a descriptor naming a frame the driver cannot
+          // open, which would be worse than reporting no frame at all.
+          let resolved = match &handle {
+            browser_protocol::FrameHandle::SharedMemory { name, .. } => match browser_frames::get(name) {
+              Some(frame) => {
+                self.frames.insert(id, frame);
+                // Bump the generation: consumers (the UI viewport) cache
+                // their rendered handle against it and rebuild only when it
+                // changes. Only a stored pixel frame counts — a GPU handle
+                // leaves the drawable pixels untouched.
+                *self.frame_versions.entry(id).or_default() += 1;
+                true
+              }
+              None => {
+                log::warn!("FrameReady for view {id} names a frame absent from the store");
+                false
+              }
+            },
+            // A GPU handle is a descriptor for a later milestone (zero-copy
+            // texture handoff); the shell cannot resolve it to pixels yet, so
+            // it is capturable but cannot be drawn. There is no store entry to
+            // resolve, so nothing can contradict it.
+            browser_protocol::FrameHandle::GpuTexture { .. } => true,
+          };
+          if resolved {
+            self.captured.insert(id, handle);
           }
         }
         _ => {}
       }
+    }
+    // `try_recv` above conflates empty with disconnected, and a dead engine
+    // must not freeze the UI silently. Check once per pump call after the
+    // queue has drained; the latch keeps the report from repeating on every
+    // timer tick.
+    if !self.engine_disconnected && matches!(self.from_engine.try_recv(), Err(TryRecvError::Disconnected)) {
+      self.engine_disconnected = true;
+      log::warn!("the engine event channel disconnected; the browser will stop updating");
     }
   }
 
@@ -260,7 +454,7 @@ impl Shell {
     } else {
       Command::RevokePermission { id, permission }
     };
-    let _ = self.to_engine.send(command);
+    self.send_command(command);
     true
   }
 }
@@ -276,6 +470,11 @@ impl Default for Shell {
 mod tests {
   use super::*;
   use browser_core::BrowserState;
+
+  /// The far end a driver waits on (ADR-0006); test-only, so it lives here
+  /// rather than beside [`ReplySender`], where a non-test build would flag
+  /// it as dead code.
+  type ReplyReceiver = crossbeam_channel::Receiver<browser_protocol::Reply<browser_protocol::FrameHandle>>;
 
   #[test]
   fn vertical_slice_opens_tab_and_receives_url() {
@@ -334,6 +533,20 @@ mod tests {
     assert!(!after.is_default);
   }
 
+  /// The settings screen reads the same table the enforcement path does:
+  /// every declared feature appears exactly once, carrying its enforcement
+  /// status. A row that lost its status would read as a live switch.
+  #[test]
+  fn every_declared_feature_reaches_the_ui_once() {
+    let shell = Shell::new();
+    let rows = shell.feature_rows();
+    assert_eq!(rows.len(), browser_config::FEATURES.len());
+    for feature in browser_config::FEATURES {
+      let matching = rows.iter().filter(|r| r.key == feature.key).count();
+      assert_eq!(matching, 1, "key {} appears {matching} times", feature.key);
+    }
+  }
+
   #[test]
   fn undeclared_feature_cannot_be_toggled() {
     let mut shell = Shell::new();
@@ -351,8 +564,32 @@ mod tests {
   fn config_supplied_at_construction_selects_topology() {
     let mut config = FeatureConfig::with_defaults();
     config.set("process.model.split", false);
-    let shell = Shell::with_config(config);
+    let shell = Shell::with_config(config, None);
     assert_eq!(shell.spawn_mode(), SpawnMode::InProcess);
+  }
+
+  /// A webdriver port hosts the driver server, so `automation.enabled` must
+  /// be declared on for the session; without a port the declared default
+  /// (off) stands. Both branches: the report can never understate a running
+  /// session, nor invent one where there is none.
+  #[test]
+  fn webdriver_port_declares_automation_on() {
+    let automation_enabled = |shell: &Shell| {
+      shell
+        .feature_rows()
+        .into_iter()
+        .find(|r| r.key == browser_config::AUTOMATION_ENABLED_KEY)
+        .expect("automation row")
+        .enabled
+    };
+    assert!(!automation_enabled(&Shell::with_config(
+      FeatureConfig::with_defaults(),
+      None
+    )));
+    assert!(automation_enabled(&Shell::with_config(
+      FeatureConfig::with_defaults(),
+      Some(4444)
+    )));
   }
 
   fn shell_with_events(events: Vec<browser_protocol::Event>) -> (Shell, Receiver<Command>) {
@@ -426,20 +663,44 @@ mod tests {
     );
   }
 
+  /// Send a capture request and return the reply channel's receiver, so a
+  /// test asserts on what the driver would actually observe.
+  fn capture_request(id: browser_protocol::ViewId) -> (browser_protocol::Request, ReplyReceiver) {
+    let (reply_tx, reply_rx) = crossbeam_channel::unbounded();
+    (
+      browser_protocol::Request::CaptureFrame { id, reply: reply_tx },
+      reply_rx,
+    )
+  }
+
   /// With `automation.enabled` off (the default), driver requests are
   /// refused even for a valid tab: the gate is feature-level, not request-level.
   #[test]
   fn driver_requests_are_refused_when_automation_is_off() {
     let (mut shell, _from_shell) = shell_with_events(vec![]);
-    assert!(!shell.handle_request(browser_protocol::Request::CaptureFrame { id: 0 }));
+    let (request, reply_rx) = capture_request(0);
+    assert!(shell.handle_request(request), "the answer must still be delivered");
+    assert_eq!(
+      reply_rx.recv().expect("a reply"),
+      browser_protocol::Reply::Refused,
+      "the gate off is a refusal, not an absence"
+    );
   }
 
   /// With the toggle on, a valid request passes validation and is accepted.
+  /// A capture for a view the engine has not painted yet is answered with
+  /// `Unavailable` — distinct from a refusal: the driver was allowed to ask.
   #[test]
-  fn driver_requests_are_accepted_when_automation_is_on() {
+  fn an_unpainted_view_answers_unavailable_not_refused() {
     let (mut shell, _from_shell) = shell_with_events(vec![]);
     assert!(shell.set_feature(browser_config::AUTOMATION_ENABLED_KEY, true));
-    assert!(shell.handle_request(browser_protocol::Request::CaptureFrame { id: 0 }));
+    let (request, reply_rx) = capture_request(0);
+    assert!(shell.handle_request(request));
+    assert_eq!(
+      reply_rx.recv().expect("a reply"),
+      browser_protocol::Reply::Unavailable,
+      "nothing painted yet is not a refusal"
+    );
   }
 
   /// Even with automation on, an unknown tab is rejected — the driver cannot
@@ -448,7 +709,175 @@ mod tests {
   fn driver_requests_for_unknown_views_are_rejected_when_enabled() {
     let (mut shell, _from_shell) = shell_with_events(vec![]);
     assert!(shell.set_feature(browser_config::AUTOMATION_ENABLED_KEY, true));
-    assert!(!shell.handle_request(browser_protocol::Request::CaptureFrame { id: 9_999 }));
+    let (request, reply_rx) = capture_request(9_999);
+    assert!(shell.handle_request(request));
+    assert_eq!(reply_rx.recv().expect("a reply"), browser_protocol::Reply::Refused);
+  }
+
+  /// A capture is served from the frame the engine announced: the reply is a
+  /// store descriptor, never pixels in-band (ADR-0006 zero-copy rule).
+  #[test]
+  fn capture_returns_the_frame_store_descriptor() {
+    let name = "capture-descriptor".to_string();
+    assert!(browser_frames::put(&name, 1, 1, vec![0u8; 4]));
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::FrameReady {
+      id: 0,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: name.clone(),
+        size: 4,
+      },
+    }]);
+    shell.pump_events();
+    assert!(shell.set_feature(browser_config::AUTOMATION_ENABLED_KEY, true));
+
+    let (request, reply_rx) = capture_request(0);
+    assert!(shell.handle_request(request));
+    match reply_rx.recv().expect("a reply") {
+      browser_protocol::Reply::Ok(browser_protocol::FrameHandle::SharedMemory { size, .. }) => {
+        assert_eq!(size, 4)
+      }
+      other => panic!("expected a shared-memory descriptor, got {other:?}"),
+    }
+    browser_frames::remove(&name);
+  }
+
+  /// A capture is answered once: the descriptor is handed to the driver and
+  /// consumed, so a repeat capture cannot report a frame that is no longer
+  /// the current one.
+  #[test]
+  fn capture_is_answered_once_per_frame() {
+    let name = "capture-once".to_string();
+    assert!(browser_frames::put(&name, 1, 1, vec![0u8; 4]));
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::FrameReady {
+      id: 0,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: name.clone(),
+        size: 4,
+      },
+    }]);
+    shell.pump_events();
+    assert!(shell.set_feature(browser_config::AUTOMATION_ENABLED_KEY, true));
+
+    let (request, reply_rx) = capture_request(0);
+    assert!(shell.handle_request(request));
+    assert!(matches!(
+      reply_rx.recv().expect("first reply"),
+      browser_protocol::Reply::Ok(_)
+    ));
+
+    let (request, reply_rx) = capture_request(0);
+    assert!(shell.handle_request(request));
+    assert_eq!(
+      reply_rx.recv().expect("second reply"),
+      browser_protocol::Reply::Unavailable,
+      "a consumed capture must not be served twice"
+    );
+    browser_frames::remove(&name);
+  }
+
+  /// A driver that abandons its request must not break the broker: the send
+  /// fails, and the shell reports that no answer was delivered rather than
+  /// panicking or hanging.
+  #[test]
+  fn an_abandoned_request_is_reported_not_panicked() {
+    let name = "capture-abandoned".to_string();
+    assert!(browser_frames::put(&name, 1, 1, vec![0u8; 4]));
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::FrameReady {
+      id: 0,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: name.clone(),
+        size: 4,
+      },
+    }]);
+    shell.pump_events();
+    assert!(shell.set_feature(browser_config::AUTOMATION_ENABLED_KEY, true));
+
+    let (reply_tx, reply_rx) = crossbeam_channel::unbounded();
+    let request = browser_protocol::Request::CaptureFrame { id: 0, reply: reply_tx };
+    // Drop the receiving end before the broker answers.
+    drop(reply_rx);
+    assert!(
+      !shell.handle_request(request),
+      "a failed send is not a delivered answer"
+    );
+    browser_frames::remove(&name);
+  }
+
+  /// A descriptor whose store entry the engine has already evicted must not
+  /// be served: the engine drops a view's previous frame on its next paint,
+  /// which can land between the announcement and the capture, and handing
+  /// back an unresolvable name would break the contract above.
+  #[test]
+  fn an_evicted_frame_is_not_served_as_a_capture() {
+    let name = "capture-evicted".to_string();
+    assert!(browser_frames::put(&name, 1, 1, vec![0u8; 4]));
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::FrameReady {
+      id: 0,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: name.clone(),
+        size: 4,
+      },
+    }]);
+    shell.pump_events();
+    assert!(shell.set_feature(browser_config::AUTOMATION_ENABLED_KEY, true));
+
+    // The engine paints again and evicts the announced frame before the
+    // shell's next pump — exactly what `paint_views` does each iteration.
+    browser_frames::remove(&name);
+
+    let (request, reply_rx) = capture_request(0);
+    assert!(shell.handle_request(request));
+    assert_eq!(
+      reply_rx.recv().expect("a reply"),
+      browser_protocol::Reply::Unavailable,
+      "an evicted frame must not be served as an unresolvable descriptor"
+    );
+  }
+
+  /// A `FrameReady` naming a frame the store does not have must not make the
+  /// view capturable: the descriptor would name a store entry the driver
+  /// cannot open, which is worse than reporting no frame at all. The frame is
+  /// left out of the store *and* the descriptor unrecorded.
+  #[test]
+  fn a_frame_absent_from_the_store_is_not_capturable() {
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::FrameReady {
+      id: 0,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: "never-stored-capture".to_string(),
+        size: 4,
+      },
+    }]);
+    shell.pump_events();
+    assert!(shell.set_feature(browser_config::AUTOMATION_ENABLED_KEY, true));
+
+    // Nothing painted: the honest answer is "nothing to describe", not a
+    // descriptor for a frame that does not exist.
+    let (request, reply_rx) = capture_request(0);
+    assert!(shell.handle_request(request));
+    assert_eq!(
+      reply_rx.recv().expect("a reply"),
+      browser_protocol::Reply::Unavailable,
+      "an unresolvable frame must not be served as a capture"
+    );
+    assert!(shell.frame(0).is_none(), "the frame must not be rendered either");
+  }
+
+  /// Closing a tab must drop its capture descriptor along with its pixels.
+  #[test]
+  fn closing_a_tab_drops_its_capture() {
+    let name = "capture-closed".to_string();
+    assert!(browser_frames::put(&name, 1, 1, vec![0u8; 4]));
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::FrameReady {
+      id: 0,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: name.clone(),
+        size: 4,
+      },
+    }]);
+    shell.pump_events();
+    shell.close_tab(0);
+    assert!(shell.captured.is_empty(), "a closed tab must not keep a capture");
+    browser_frames::remove(&name);
   }
 
   /// Events carrying no payload must pass through without altering state.
@@ -463,6 +892,151 @@ mod tests {
     ]);
     shell.pump_events();
     assert_eq!(shell.state.tab(0).expect("tab").url, "https://known.example");
+  }
+
+  /// A `FrameReady` for a known tab pulls the named frame out of the store
+  /// into the shell's per-tab frame cache.
+  #[test]
+  fn frame_ready_stores_the_named_frame() {
+    let name = "shell-test-frame";
+    browser_frames::remove(name);
+    assert!(browser_frames::put(name, 2, 1, vec![0x11u8; 8]));
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::FrameReady {
+      id: 0,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: name.to_string(),
+        size: 8,
+      },
+    }]);
+    shell.pump_events();
+    let frame = shell.frame(0).expect("frame must be cached");
+    assert_eq!(frame.width, 2);
+    assert_eq!(frame.height, 1);
+    assert_eq!(frame.pixels, vec![0x11u8; 8]);
+    browser_frames::remove(name);
+  }
+
+  /// A `FrameReady` naming a frame absent from the store (engine bug, or a
+  /// frame evicted before the shell got to it) is dropped, not trusted —
+  /// the tab keeps whatever frame it had.
+  #[test]
+  fn frame_ready_with_missing_name_is_dropped() {
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::FrameReady {
+      id: 0,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: "absent-frame".to_string(),
+        size: 4,
+      },
+    }]);
+    shell.pump_events();
+    assert!(shell.frame(0).is_none(), "a missing frame must not be cached");
+  }
+
+  /// A `FrameReady` for an unknown tab is dropped by the validation gate
+  /// before the frame is ever resolved.
+  #[test]
+  fn frame_ready_for_unknown_tab_is_dropped() {
+    let name = "shell-test-unknown";
+    browser_frames::remove(name);
+    assert!(browser_frames::put(name, 1, 1, vec![0u8; 4]));
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::FrameReady {
+      id: 9_999,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: name.to_string(),
+        size: 4,
+      },
+    }]);
+    shell.pump_events();
+    // The frame is still in the store (the shell never claimed it) and the
+    // shell holds nothing for the forged id.
+    assert!(browser_frames::get(name).is_some());
+    assert!(shell.frame(9_999).is_none());
+    browser_frames::remove(name);
+  }
+
+  /// Closing a tab drops its cached frame: the view is gone and the shell
+  /// must not keep rendering (or holding) pixels for it.
+  #[test]
+  fn closing_a_tab_drops_its_frame() {
+    let name = "shell-test-close";
+    browser_frames::remove(name);
+    assert!(browser_frames::put(name, 1, 1, vec![0x22u8; 4]));
+    let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::FrameReady {
+      id: 0,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: name.to_string(),
+        size: 4,
+      },
+    }]);
+    shell.pump_events();
+    assert!(shell.frame(0).is_some());
+    shell.close_tab(0);
+    assert!(shell.frame(0).is_none(), "closed tab must not keep a frame");
+    browser_frames::remove(name);
+  }
+
+  /// Each `FrameReady` that lands bumps the tab's frame generation (the UI
+  /// caches its image handle against it); a frame that fails to resolve
+  /// bumps nothing, and closing the tab resets the counter with everything
+  /// else.
+  #[test]
+  fn each_frame_ready_bumps_the_frame_generation() {
+    let name_a = "shell-test-gen-a";
+    let name_b = "shell-test-gen-b";
+    browser_frames::remove(name_a);
+    browser_frames::remove(name_b);
+    assert!(browser_frames::put(name_a, 1, 1, vec![0x44u8; 4]));
+    assert!(browser_frames::put(name_b, 1, 1, vec![0x55u8; 4]));
+    let (mut shell, _from_shell) = shell_with_events(vec![
+      browser_protocol::Event::FrameReady {
+        id: 0,
+        handle: browser_protocol::FrameHandle::SharedMemory {
+          name: name_a.to_string(),
+          size: 4,
+        },
+      },
+      // An unresolvable frame must not bump the counter.
+      browser_protocol::Event::FrameReady {
+        id: 0,
+        handle: browser_protocol::FrameHandle::SharedMemory {
+          name: "shell-test-gen-absent".to_string(),
+          size: 4,
+        },
+      },
+      browser_protocol::Event::FrameReady {
+        id: 0,
+        handle: browser_protocol::FrameHandle::SharedMemory {
+          name: name_b.to_string(),
+          size: 4,
+        },
+      },
+    ]);
+    assert_eq!(shell.frame_version(0), 0, "no frame has landed yet");
+    shell.pump_events();
+    assert_eq!(shell.frame_version(0), 2, "only resolved frames bump");
+    shell.close_tab(0);
+    assert_eq!(shell.frame_version(0), 0, "closing must drop the generation");
+    browser_frames::remove(name_a);
+    browser_frames::remove(name_b);
+  }
+
+  /// A dead engine (its command receiver dropped) must not hang or break the
+  /// broker: commands are dropped with a log, tab state still updates, and
+  /// the shell keeps answering.
+  #[test]
+  fn the_broker_keeps_working_when_the_engine_is_gone() {
+    // `_events_tx` (underscore binding, not `let _ =`) keeps the events
+    // channel alive for the whole test.
+    let (_events_tx, events_rx) = crossbeam_channel::unbounded();
+    let (to_engine_tx, engine_side_rx) = crossbeam_channel::unbounded();
+    drop(engine_side_rx); // the engine is gone: no one receives commands
+    let state = BrowserState::default();
+    let mut shell = Shell::with_channels(state, to_engine_tx, events_rx);
+    let id = shell.open_tab("https://example.com").expect("navigable URL opens");
+    assert!(shell.tab(id).is_some(), "the tab exists regardless of the engine");
+    assert!(shell.navigate(id, "https://other.example"));
+    assert!(shell.go_back(id));
+    shell.close_tab(id);
   }
 
   #[test]
@@ -706,5 +1280,29 @@ mod tests {
       }
       other => panic!("unexpected command: {other:?}"),
     }
+  }
+
+  /// Input reaches the engine for known tabs only: an event for a tab that
+  /// no longer exists is dropped silently, so a tab closed mid-gesture can
+  /// never resurrect a command for it.
+  #[test]
+  fn input_events_reach_the_engine_only_for_known_tabs() {
+    let (mut shell, from_shell) = shell_with_events(vec![]);
+    // The harness opens exactly one tab (id 0).
+    let event = browser_protocol::InputEvent::PointerMoved { x: 1.0, y: 2.0 };
+    shell.send_input(0, event.clone());
+    match from_shell.try_recv() {
+      Ok(Command::InputEvent { id, event: received }) => {
+        assert_eq!(id, 0);
+        match received {
+          browser_protocol::InputEvent::PointerMoved { x, y } => assert_eq!((x, y), (1.0, 2.0)),
+          other => panic!("unexpected event: {other:?}"),
+        }
+      }
+      other => panic!("unexpected command: {other:?}"),
+    }
+
+    shell.send_input(9_999, event);
+    assert!(from_shell.try_recv().is_err());
   }
 }

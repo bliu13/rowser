@@ -31,20 +31,51 @@ pub enum RiskTier {
 /// One user-visible switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Feature {
-  /// Stable machine key. Persisted in the config file; renaming is a
-  /// breaking change for existing user profiles.
+  /// Stable machine key; renaming one is a breaking change, since keys are
+  /// public API (see [`keys`]). Config-file persistence is future work:
+  /// overrides live for the session only today.
   pub key: &'static str,
   /// Human label for the settings UI.
   pub label: &'static str,
   /// What the feature does, shown as help text.
   pub description: &'static str,
   pub tier: RiskTier,
+  /// Whether any code path actually honours the switch.
+  ///
+  /// A feature can be declared, defaulted, and still be a no-op: the UI
+  /// toggles it, but nothing reads it yet. Rendered as
+  /// "planned" rather than on/off, because a user who flips a planned feature
+  /// changes nothing and must not be told otherwise. Every `Planned` feature
+  /// is on the roadmap; flipping one here is part of shipping its
+  /// enforcement, and `planned_features_match_the_key_table` keeps the list
+  /// honest.
+  pub status: FeatureStatus,
   /// Value used when the user has not expressed a preference.
   pub default: bool,
 }
 
+/// Whether a declared feature is wired to enforcement yet.
+///
+/// Deliberately no `Default`: every feature row states its status
+/// explicitly, and a defaulting `Enforced` would claim enforcement for a
+/// feature nobody checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FeatureStatus {
+  /// Enforcement reads this key; toggling it changes behaviour.
+  Enforced,
+  /// Declared and shown in the UI, but no code reads the key yet. The
+  /// user-visible label is "planned".
+  Planned,
+}
+
 /// Every feature rowser knows about. The single source of truth shared by
 /// enforcement code and the settings UI.
+///
+/// `status` must match reality: a feature whose enforcement is still roadmap
+/// work is `Planned`, whatever its `default`. The tutorial, the settings UI,
+/// and the startup report all render from this table, so an inaccurate value
+/// here is a claim the product makes to its users.
 pub const FEATURES: &[Feature] = &[
   Feature {
     key: "process.model.split",
@@ -53,6 +84,7 @@ pub const FEATURES: &[Feature] = &[
             instead of a thread. Stronger isolation; uses more memory.",
     tier: RiskTier::Security,
     default: true,
+    status: FeatureStatus::Planned,
   },
   Feature {
     key: "sandbox.os_policy",
@@ -61,6 +93,7 @@ pub const FEATURES: &[Feature] = &[
             Landlock, Seatbelt, AppContainer) to content processes.",
     tier: RiskTier::Security,
     default: true,
+    status: FeatureStatus::Planned,
   },
   Feature {
     key: "sandbox.strict_validation",
@@ -69,6 +102,7 @@ pub const FEATURES: &[Feature] = &[
             processes. Disabling this weakens the broker's trust boundary.",
     tier: RiskTier::Security,
     default: true,
+    status: FeatureStatus::Enforced,
   },
   Feature {
     key: "permissions.brokered",
@@ -77,6 +111,7 @@ pub const FEATURES: &[Feature] = &[
             notification grants through the broker instead of granting directly.",
     tier: RiskTier::Security,
     default: true,
+    status: FeatureStatus::Enforced,
   },
   Feature {
     key: "network.http3",
@@ -84,6 +119,7 @@ pub const FEATURES: &[Feature] = &[
     description: "Use QUIC/HTTP3 where available. Falls back to TCP on failure.",
     tier: RiskTier::Caution,
     default: true,
+    status: FeatureStatus::Planned,
   },
   Feature {
     key: "render.zero_copy",
@@ -92,6 +128,7 @@ pub const FEATURES: &[Feature] = &[
             copying pixels across the process boundary.",
     tier: RiskTier::Caution,
     default: true,
+    status: FeatureStatus::Planned,
   },
   Feature {
     key: "experimental.web_platform",
@@ -100,6 +137,7 @@ pub const FEATURES: &[Feature] = &[
             Expect sites to break.",
     tier: RiskTier::Caution,
     default: false,
+    status: FeatureStatus::Planned,
   },
   Feature {
     key: "automation.enabled",
@@ -109,6 +147,7 @@ pub const FEATURES: &[Feature] = &[
             with this on can navigate, send input, and capture frames.",
     tier: RiskTier::Security,
     default: false,
+    status: FeatureStatus::Enforced,
   },
 ];
 
@@ -183,8 +222,8 @@ impl Feature {
 
 /// Resolved feature state: declared defaults overlaid with user overrides.
 ///
-/// Unknown keys are retained rather than dropped, so a config file written by
-/// a newer build keeps its settings after being opened by an older one.
+/// Unknown keys are retained rather than dropped, so settings serialized by
+/// a newer build are kept when an older one deserializes them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeatureConfig {
   #[serde(default)]
@@ -213,8 +252,8 @@ impl FeatureConfig {
     }
   }
 
-  /// Override a feature. Returns `false` if the key is not declared, so the
-  /// UI cannot silently persist a typo'd setting.
+  /// Override a feature. Returns `false` if the key is not declared, so a
+  /// typo'd setting can never be recorded.
   pub fn set(&mut self, key: &str, enabled: bool) -> bool {
     if Feature::by_key(key).is_none() {
       return false;
@@ -258,6 +297,7 @@ impl FeatureConfig {
         label: feature.label,
         description: feature.description,
         tier: feature.tier,
+        status: feature.status,
         enabled: self.is_enabled(feature.key),
         is_default: self.overrides.get(feature.key).is_none_or(|&v| v == feature.default),
       })
@@ -274,6 +314,8 @@ pub struct FeatureRow {
   pub label: &'static str,
   pub description: &'static str,
   pub tier: RiskTier,
+  /// Whether enforcement honours this key yet (see [`Feature::status`]).
+  pub status: FeatureStatus,
   pub enabled: bool,
   /// Whether the current value is just the shipped default.
   pub is_default: bool,
@@ -386,6 +428,48 @@ mod tests {
     let json = serde_json::to_string(&config).expect("serialize");
     let back: FeatureConfig = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(back.theme(), ThemePreference::Light);
+  }
+
+  /// The `Planned` set must match what is actually on the roadmap. Pinned as
+  /// a list so shipping enforcement without flipping the feature's `status`
+  /// (or declaring a new no-op as `Enforced`) fails here instead of leaving
+  /// the UI and the startup report claiming a capability that is absent.
+  #[test]
+  fn planned_features_match_the_key_table() {
+    let planned: Vec<&str> = FEATURES
+      .iter()
+      .filter(|f| f.status == FeatureStatus::Planned)
+      .map(|f| f.key)
+      .collect();
+    assert_eq!(
+      planned,
+      vec![
+        keys::SPLIT_PROCESS,
+        keys::OS_POLICY,
+        keys::HTTP3,
+        keys::ZERO_COPY,
+        keys::WEB_PLATFORM,
+      ],
+      "roadmap items 2-4 plus the split; flip a feature's status as its \
+        enforcement lands"
+    );
+  }
+
+  /// A `Planned` row must still carry its resolved value, so the UI can show
+  /// "planned" without losing what the user set.
+  #[test]
+  fn planned_rows_report_status_and_value() {
+    let mut config = FeatureConfig::with_defaults();
+    let rows = config.rows();
+    let row = rows.iter().find(|r| r.key == keys::SPLIT_PROCESS).expect("row present");
+    assert_eq!(row.status, FeatureStatus::Planned);
+    assert!(row.enabled);
+
+    config.set(keys::SPLIT_PROCESS, false);
+    let rows = config.rows();
+    let row = rows.iter().find(|r| r.key == keys::SPLIT_PROCESS).expect("row present");
+    assert_eq!(row.status, FeatureStatus::Planned);
+    assert!(!row.enabled);
   }
 
   /// Every declared feature's key must be reachable through the `keys`

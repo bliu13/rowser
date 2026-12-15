@@ -11,6 +11,11 @@ publish = false
 
 [dependencies]
 serde = { workspace = true }
+# Reply channels for driver requests (ADR-0006): a request carries the channel
+# its answer comes back on, so there is no second control surface. Same typed
+# channel the shell/engine seam uses (ADR-0005), and `Send + Sync` so the shape
+# survives the process split.
+crossbeam-channel = { workspace = true }
 
 [dev-dependencies]
 serde_json = "1"

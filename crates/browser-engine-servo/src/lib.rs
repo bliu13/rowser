@@ -3,9 +3,10 @@
 //! Wraps Servo embedding lifecycles behind the `browser-protocol` contract so
 //! core/shell never touch engine internals. Two implementations sit behind
 //! one seam:
-//!   - the **stub** (default): echoes navigation events from a worker thread,
-//!     so the vertical slice — shell → protocol → engine → shell — can be
-//!     wired and tested without building Servo;
+//!   - the **stub** (default): echoes navigation events from a worker thread
+//!     and emits one small synthetic frame per created view, so the vertical
+//!     slice — shell → protocol → engine → shell — can be wired and tested
+//!     without building Servo, including the frame-export path;
 //!   - the **real adapter** (`servo` feature, `servo_adapter` module): runs
 //!     the crates.io Servo engine on a dedicated worker thread, translating
 //!     protocol commands into Servo API calls and Servo callbacks into
@@ -20,13 +21,72 @@ use browser_config::{FeatureConfig, keys};
 use browser_protocol::{Command, Event};
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "servo")]
 pub mod servo_adapter;
+// The WebDriver driver protocol (ADR-0006): Servo's own HTTP server enabled
+// behind the adapter. Private — only `servo_adapter` drives it.
+#[cfg(feature = "servo")]
+mod webdriver;
 
 /// Machine key of the process-model toggle, referenced from the centralized
 /// key table in `browser-config` so it cannot drift from the declaration.
 const SPLIT_PROCESS_KEY: &str = keys::SPLIT_PROCESS;
+
+/// Stub synthetic frame dimensions. Small on purpose: the stub exists to
+/// exercise the frame-export path end to end (store → `FrameReady` → shell),
+/// not to rasterize anything — 2×2 pixels is the smallest frame that still
+/// round-trips through the iced `Image` widget.
+const STUB_FRAME_WIDTH: u32 = 2;
+const STUB_FRAME_HEIGHT: u32 = 2;
+
+/// Process-wide frame-name sequence: frame names embed this counter, so
+/// they stay unique across every engine session sharing one process. View
+/// ids and per-session counters restart at zero for each session, so a
+/// per-session counter alone would collide between concurrent sessions
+/// (tests spawn several stub workers at once).
+static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The next frame-name sequence number. `Relaxed` suffices: uniqueness
+/// comes from the atomic fetch-add itself, not from ordering against other
+/// memory operations.
+fn next_frame_seq() -> u64 {
+  FRAME_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Formats a stub frame name. The sequence is process-wide
+/// ([`next_frame_seq`]), so names stay unique across views, engine
+/// sessions, and lifetimes.
+fn stub_frame_name(id: u64, seq: u64) -> String {
+  format!("stub-frame-{id}-{seq}")
+}
+
+/// Store one synthetic solid-colour frame for view `id` and return the
+/// `FrameReady` event naming it, or `None` if the store refused it: a frame
+/// that is not in the store must never be announced. The pixels are a fixed
+/// grey — enough to prove the store round-trip without implying any
+/// rendering happened.
+fn stub_frame_event(id: u64) -> Option<Event> {
+  let name = stub_frame_name(id, next_frame_seq());
+  let grey = [0x80u8; 4];
+  let pixels: Vec<u8> = grey.iter().copied().cycle().take(16).collect();
+  debug_assert_eq!(pixels.len(), (STUB_FRAME_WIDTH * STUB_FRAME_HEIGHT * 4) as usize);
+  // A failed put here would be a bug (the length is a compile-time-known
+  // constant), so it logs loudly and suppresses the announcement rather
+  // than naming a frame the shell cannot resolve.
+  if !browser_frames::put(&name, STUB_FRAME_WIDTH, STUB_FRAME_HEIGHT, pixels) {
+    log::warn!("stub frame {name} could not be stored");
+    return None;
+  }
+  Some(Event::FrameReady {
+    id,
+    handle: browser_protocol::FrameHandle::SharedMemory {
+      name,
+      size: (STUB_FRAME_WIDTH * STUB_FRAME_HEIGHT * 4) as u64,
+    },
+  })
+}
 
 /// Maximum events buffered between the content worker and the broker before
 /// backpressure engages. Bounded so a flooded or compromised content process
@@ -93,6 +153,9 @@ impl EngineAdapter {
   /// without bound. The queue is flushed to the broker each tick.
   pub fn run(self) {
     let mut queue: VecDeque<Event> = VecDeque::with_capacity(EVENT_QUEUE_CAPACITY.min(64));
+    // Each `CreateView` emits exactly one synthetic frame (mirroring the
+    // real adapter's "one frame per paint" cadence at the smallest scale);
+    // name uniqueness is the process-wide sequence, not a per-run counter.
     while let Ok(cmd) = self.from_shell.recv() {
       match cmd {
         Command::CreateView { id, url, .. } => {
@@ -104,6 +167,11 @@ impl EngineAdapter {
               state: browser_protocol::LoadState::Complete,
             },
           );
+          // One synthetic frame so the default build exercises the full
+          // frame-export path (store → event → shell).
+          if let Some(ev) = stub_frame_event(id) {
+            let _ = push_with_backpressure(&mut queue, ev);
+          }
         }
         Command::Navigate { id, url } => {
           // Same terminal-state contract as the real adapter: a load
@@ -136,7 +204,10 @@ impl EngineAdapter {
         // and reports the new URL).
         | Command::GoBack { .. }
         | Command::GoForward { .. } => {
-          // TODO: wire to Servo once the real adapter lands.
+          // Accepted and ignored: the stub has nothing to act on here. The
+          // real adapter (`servo` feature) implements view lifecycle,
+          // history, and windowed input; permissions land with a later
+          // milestone.
         }
       }
       // Flush whatever is buffered to the broker this tick.
@@ -150,10 +221,15 @@ impl EngineAdapter {
 /// Spawn the engine worker (thread for in-process mode; reduced-privilege
 /// process for split mode). Returns the broker-side endpoints.
 ///
+/// `webdriver_port`, when `Some`, asks the real adapter to start Servo's
+/// WebDriver HTTP server on that port so external drivers can drive the
+/// session (ADR-0006). The stub engine has no Servo to drive: it reports the
+/// request instead of serving it.
+///
 /// Both variants hand back the same endpoint pair, so callers cannot tell the
 /// topology by inspection: that is the property that lets the two modes share
 /// one codebase.
-pub fn spawn(mode: SpawnMode) -> (Sender<Command>, Receiver<Event>) {
+pub fn spawn(mode: SpawnMode, webdriver_port: Option<u16>) -> (Sender<Command>, Receiver<Event>) {
   let (to_engine, from_shell) = crossbeam_channel::unbounded();
   let (to_shell, from_engine) = crossbeam_channel::unbounded();
   // Log the topology decision: it is a security-relevant state transition
@@ -165,11 +241,18 @@ pub fn spawn(mode: SpawnMode) -> (Sender<Command>, Receiver<Event>) {
     // engine runs on one dedicated worker thread; the waker pings its event
     // loop from whatever thread Servo calls it on. The broker never blocks
     // on it: commands and events cross only through these channels.
-    std::thread::spawn(move || servo_adapter::run(to_shell, from_shell));
+    std::thread::spawn(move || servo_adapter::run(to_shell, from_shell, webdriver_port));
   }
   #[cfg(not(feature = "servo"))]
   {
     let _ = mode;
+    // The stub engine has no Servo to drive, so it cannot host a WebDriver
+    // server. The entry point rejects `--webdriver-port` before spawn in this
+    // build, so a port here would be a caller bug — say so rather than drop
+    // the request silently.
+    if webdriver_port.is_some() {
+      log::warn!("WebDriver server requested, but the stub engine cannot host it");
+    }
     let adapter = EngineAdapter::new(to_shell, from_shell);
     std::thread::spawn(move || adapter.run());
   }
@@ -219,7 +302,7 @@ mod tests {
   #[test]
   fn both_modes_return_working_channels() {
     for mode in [SpawnMode::InProcess, SpawnMode::Split] {
-      let (to_engine, from_engine) = spawn(mode);
+      let (to_engine, from_engine) = spawn(mode, None);
       to_engine
         .send(Command::Navigate {
           id: 1,
@@ -255,10 +338,11 @@ mod tests {
     }
   }
 
-  /// `CreateView` must echo both the URL and a load completion.
+  /// `CreateView` must echo both the URL and a load completion, plus one
+  /// synthetic frame so the stub exercises the frame-export path.
   #[test]
   fn create_view_reports_url_and_load_state() {
-    let (to_engine, from_engine) = spawn(SpawnMode::InProcess);
+    let (to_engine, from_engine) = spawn(SpawnMode::InProcess, None);
     to_engine
       .send(Command::CreateView {
         id: 3,
@@ -274,7 +358,8 @@ mod tests {
 
     let mut got_url = false;
     let mut got_load = false;
-    for _ in 0..2 {
+    let mut got_frame = false;
+    for _ in 0..3 {
       match from_engine.recv().expect("event") {
         Event::UrlChanged { id, url } => {
           assert_eq!(id, 3);
@@ -286,17 +371,28 @@ mod tests {
           assert_eq!(state, browser_protocol::LoadState::Complete);
           got_load = true;
         }
+        Event::FrameReady { id, handle } => {
+          assert_eq!(id, 3);
+          // The stub's synthetic frame is 2x2 RGBA.
+          match handle {
+            browser_protocol::FrameHandle::SharedMemory { size, .. } => {
+              assert_eq!(size, (STUB_FRAME_WIDTH * STUB_FRAME_HEIGHT * 4) as u64);
+            }
+            other => panic!("unexpected handle: {other:?}"),
+          }
+          got_frame = true;
+        }
         other => panic!("unexpected event: {other:?}"),
       }
     }
-    assert!(got_url && got_load);
+    assert!(got_url && got_load && got_frame);
   }
 
   /// Commands the stub does not act on must be accepted silently rather than
   /// erroring or deadlocking the worker.
   #[test]
   fn unimplemented_commands_are_accepted_without_events() {
-    let (to_engine, from_engine) = spawn(SpawnMode::InProcess);
+    let (to_engine, from_engine) = spawn(SpawnMode::InProcess, None);
     let bounds = browser_protocol::Bounds {
       x: 0,
       y: 0,
@@ -309,8 +405,33 @@ mod tests {
       Command::InputEvent {
         id: 1,
         event: browser_protocol::InputEvent::Key {
-          code: 13,
+          key: "Enter".to_string(),
           pressed: true,
+          modifiers: 0x200,
+          repeat: false,
+        },
+      },
+      Command::InputEvent {
+        id: 1,
+        event: browser_protocol::InputEvent::Pointer {
+          x: 1.5,
+          y: 2.5,
+          button: 0,
+          pressed: true,
+        },
+      },
+      Command::InputEvent {
+        id: 1,
+        event: browser_protocol::InputEvent::PointerMoved { x: 3.5, y: 4.5 },
+      },
+      Command::InputEvent {
+        id: 1,
+        event: browser_protocol::InputEvent::Scroll {
+          x: 5.5,
+          y: 6.5,
+          delta_x: 0.0,
+          delta_y: -1.0,
+          lines: true,
         },
       },
       Command::GrantPermission {
@@ -364,7 +485,8 @@ mod tests {
 
     let mut got_url = false;
     let mut got_load = false;
-    for _ in 0..2 {
+    let mut got_frame = false;
+    for _ in 0..3 {
       match event_rx.recv().expect("event") {
         Event::UrlChanged { id, url } => {
           assert_eq!(id, 7);
@@ -376,10 +498,14 @@ mod tests {
           assert_eq!(state, browser_protocol::LoadState::Complete);
           got_load = true;
         }
+        Event::FrameReady { id, .. } => {
+          assert_eq!(id, 7);
+          got_frame = true;
+        }
         other => panic!("unexpected event: {other:?}"),
       }
     }
-    assert!(got_url && got_load);
+    assert!(got_url && got_load && got_frame);
     drop(command_tx);
   }
 
@@ -397,6 +523,33 @@ mod tests {
     // Ending the sender must not produce any event: the stub has no history.
     drop(command_tx);
     assert!(event_rx.recv().is_err(), "history steps must emit nothing");
+  }
+
+  /// The stub's synthetic frame must actually land in the process-wide
+  /// frame store: the `FrameReady` event is only useful if the shell can
+  /// resolve the name it carries.
+  #[test]
+  fn stub_frame_is_stored_under_its_name() {
+    // The announced name comes from the process-wide sequence, so it is
+    // unique by construction: no residue from earlier runs can exist, and
+    // the store must hold exactly what the event names.
+    let event = stub_frame_event(42).expect("the stub frame must be announced");
+    let name = match event {
+      Event::FrameReady {
+        id,
+        handle: browser_protocol::FrameHandle::SharedMemory { name, size },
+      } => {
+        assert_eq!(id, 42);
+        assert_eq!(size, (STUB_FRAME_WIDTH * STUB_FRAME_HEIGHT * 4) as u64);
+        name
+      }
+      other => panic!("unexpected event: {other:?}"),
+    };
+    let frame = browser_frames::get(&name).expect("stub frame must be stored");
+    assert_eq!(frame.width, STUB_FRAME_WIDTH);
+    assert_eq!(frame.height, STUB_FRAME_HEIGHT);
+    assert_eq!(frame.pixels.len(), (STUB_FRAME_WIDTH * STUB_FRAME_HEIGHT * 4) as usize);
+    browser_frames::remove(&name);
   }
 
   /// The bounded queue must not grow without limit: pushing far past the
@@ -459,7 +612,7 @@ mod tests {
   /// more than capacity events per drain.
   #[test]
   fn navigate_flood_is_bounded() {
-    let (to_engine, from_engine) = spawn(SpawnMode::InProcess);
+    let (to_engine, from_engine) = spawn(SpawnMode::InProcess, None);
     for i in 0..(EVENT_QUEUE_CAPACITY * 2) {
       to_engine
         .send(Command::Navigate {
