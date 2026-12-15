@@ -13,14 +13,27 @@ Expected output:
 
 ```text
 rowser: opened tab 0
-  [x] Separate content process       (process.model.split)
-  [x] OS-level sandbox               (sandbox.os_policy)
+  [ ] Experimental web platform features (experimental.web_platform planned)
+  [ ] HTTP/3                       (network.http3 planned)
+  [ ] Zero-copy frame handoff      (render.zero_copy planned)
+  [x] Brokered permissions         (permissions.brokered)
   ...
 ```
 
 The tab line is the shell→engine→shell round trip (the engine is a stub
 today). The table is every declared feature — the same data the settings UI
 renders.
+
+A checked box means the switch is **enforced**: some code path reads that key
+and acting on it. An unchecked box labelled `planned` means the feature is
+declared, but nothing reads it yet — flipping it changes no behaviour
+(overrides are session-only until config persistence lands). Read that
+column as a promise, not a claim: the split-process and OS-sandbox rows are
+roadmap items
+([architecture.md §Known gaps](../explanation/architecture.md#known-gaps),
+[ADR-0001](../decisions/0001-process-model.md)). The declaration itself is
+the source of truth for which rows are `planned` (`Feature::status` in
+`crates/browser-config/src/lib.rs`); a test fails if the two drift.
 
 To see what the browser is doing under the hood, run with logging on:
 

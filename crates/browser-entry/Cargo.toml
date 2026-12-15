@@ -21,6 +21,9 @@ servo = ["browser-engine-servo/servo"]
 [dependencies]
 browser-protocol = { workspace = true }
 browser-config = { workspace = true }
+# The frame store: `--screenshot-out` reads the engine's last frame back out
+# of it after the session ends (the frame never rides the event channel).
+browser-frames = { workspace = true }
 browser-core = { workspace = true }
 browser-sandbox = { workspace = true }
 browser-engine-servo = { workspace = true }

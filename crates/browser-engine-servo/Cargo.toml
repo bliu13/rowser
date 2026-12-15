@@ -32,6 +32,8 @@ servo = [
   "dep:dpi",
   "dep:rustls",
   "dep:tempfile",
+  "dep:webdriver_server",
+  "dep:euclid",
   "servo/bundled",
   "servo/harfrust",
   "servo/aws-lc-rs",
@@ -40,6 +42,9 @@ servo = [
 [dependencies]
 browser-protocol = { workspace = true }
 browser-config = { workspace = true }
+# Process-wide frame store: the engine puts rendered pixels here and names
+# them in `FrameReady` events; the shell reads them back (see the crate docs).
+browser-frames = { workspace = true }
 # Facade only: the backend (env_logger) is installed by the binary.
 log = { workspace = true }
 
@@ -79,13 +84,27 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 # every run. Servo's storage falls back to an unmanaged temp dir when no
 # config dir is given; versions mirror Servo's own dep.
 tempfile = { version = "3", optional = true }
+# Servo's own WebDriver HTTP server (ADR-0006: WebDriver is the standard
+# control protocol, and the engine ships the server). Published by the Servo
+# project with every release, MPL-2.0 like the engine; renamed here so the
+# code reads `webdriver_server::`. Versions mirror the Servo release's
+# workspace so cargo unifies to one copy of each shared dep.
+webdriver_server = { package = "servo-webdriver-server", version = "0.9", optional = true }
+# Geometry types the driver protocol needs that the `servo` re-exports do not
+# cover (`Size2D`, `Rect` for viewport/window rects). Servo's own workspace
+# pins euclid 0.22, so this unifies with the engine's copy — zero extra
+# compilation.
+euclid = { version = "0.22", optional = true }
 
 # Real engine, from the crates.io release (published by the Servo project
-# with every release). default-features = false: skip
-# devtools/js_jit/clipboard defaults we do not need for a navigation-first
-# adapter; multiprocess, harfrust, and aws-lc-rs stay on (see the `servo`
-# feature above). multiprocess lets content run in its own process (the
-# split-process story, ADR-0001).
+# with every release). default-features = false: skip the devtools/js_jit/
+# clipboard defaults a navigation-first adapter does not need; multiprocess
+# and the shaping/crypto backends come in via the `servo` feature above.
+#
+# The `multiprocess` cargo feature only compiles Servo's content-process
+# paths. The runtime topology is `opts.multiprocess` (default false, never
+# set by the adapter), so content runs in-process today (ADR-0001); wiring
+# the real split is an integration task (ADR-0001 decision 4).
 servo = { version = "0.9", optional = true, default-features = false, features = [
   "multiprocess",
 ] }

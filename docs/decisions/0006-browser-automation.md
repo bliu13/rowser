@@ -40,6 +40,25 @@ channel beside the security architecture. Three forces shape the answer:
   for actions that need a _response or state read_ — today: screenshot
   capture. Fire-and-forget actions (open, navigate, input) stay as plain
   `Command`s through the same seam. No parallel RPC protocol is created.
+- **A request carries its own reply channel.** A `Request` variant that needs
+  an answer takes a oneshot sender for its response — the same shape Servo's
+  embedder uses (`WebDriverCommandMsg::TakeScreenshot(webview_id, rect,
+  Sender<Result<...>>)`; every responding command carries a
+  `GenericOneshotSender`). The channel _is_ the correlation: no second
+  control surface, no request-id bookkeeping, and one shape that works
+  unchanged across threads and processes.
+- **Outcomes are distinct values, never an absence.** A request that cannot
+  be served reports why — `Reply::Refused` (gate off or unknown view) versus
+  `Reply::Unavailable` (accepted, nothing to report yet) versus `Reply::Ok` —
+  so a driver can act on either correctly. The gate still refuses before
+  anything else is considered.
+- **The broker never blocks on a driver.** It answers once and returns; a
+  driver that has gone away is a failed send, reported and logged, not a
+  panic and not a stall. Any numeric wait bound belongs to whoever waits and
+  is chosen deliberately there, not inherited from Servo's constant.
+- The reply channel stays process-safe: fixed-width wire types and no
+  `unsafe` still apply, and the channel is a descriptor, not a capability —
+  it carries no payload beyond what the request already named.
 
 ### Standards: WebDriver first, CDP later
 
@@ -67,7 +86,9 @@ channel beside the security architecture. Three forces shape the answer:
   existing user-decides flow. A driver never grants permissions to itself.
 - Screenshot/frame capture returns the existing `FrameHandle` descriptor
   (shared-memory fallback), never raw pixels in-band — the zero-copy rule
-  applies to automation output too.
+  applies to automation output too. The shell answers a capture with the
+  descriptor of the frame the engine last announced for that view, and
+  consumes it, so a capture describes exactly one frame.
 
 ### CI testability
 
@@ -97,3 +118,10 @@ must not leak into default browser operation (off unless declared).
 - A real harness or agent integration shows the typed seam's request set is
   too thin (e.g. needs DOM-level queries): extend the seam deliberately,
   never bolt on a parallel channel.
+- If the reply channel proves awkward to serialize across the real process
+  split (Servo's `GenericOneshotSender` suggests it will not be), fall back
+  to a correlation-id plus a response event on the existing event channel —
+  the same seam, no new surface.
+- If WebDriver enablement makes our own request family redundant for capture
+  (Servo's server already implements `screenshot`), prefer the engine's
+  implementation and shrink ours to what WebDriver does not cover.

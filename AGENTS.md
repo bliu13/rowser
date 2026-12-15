@@ -23,6 +23,10 @@ for the index (Diátaxis map + ADR list). Architecture rationale lives in
 5. **Never claim a security capability that is not enforced.** Platform
     modules report `None` until truly driven; the system fails closed.
 6. **No git commits or branches** unless the user explicitly asks.
+7. **The user runs every build and verification command.** Never invoke
+    `cargo build/check/test/clippy/fmt/run` or `scripts/*.sh`; hand over
+    the exact commands instead and mark work unverified until their run
+    confirms it.
 
 ## Layout
 
@@ -39,7 +43,8 @@ crates/
   browser-platform/         # os/<name>.rs + arch/ behind the Platform trait
   browser-core/             # tabs, permission broker
   browser-sandbox/          # hostile-input validation, status reporting
-  browser-engine-servo/     # Servo adapter: stub (default) + real engine behind the `servo` feature (src/servo_adapter.rs; all FFI lives here)
+  browser-frames/           # process-wide render-frame store (dependency-free leaf)
+  browser-engine-servo/     # Servo adapter: stub (default) + real engine behind the `servo` feature (src/servo_adapter.rs, src/webdriver.rs; all FFI lives here)
   shell-iced/               # presentation only; validates inbound events; design tokens in src/theme.rs
   browser-entry/            # thin binary entry point
 docs/                       # Diátaxis + C4 mermaid
@@ -92,10 +97,25 @@ back; every inbound event passes `browser-sandbox` validation.
   engine on a dedicated worker thread, `select!`-multiplexed broker commands
   and event-loop waker, software rendering context). The `--servo-url <URL>`
   headless flag drives the real engine end-to-end (open one page, wait for
-  the load to settle, report, exit) when built with `--features servo`.
-  Nothing renders in the iced UI yet; frame export is the next milestone.
+  the load to settle, report, exit) when built with `--features servo`;
+  `--screenshot-out <PATH>` writes the last rendered frame as a PPM.
+- **Frame export is wired**: the engine paints each view every pump
+  iteration, publishes the RGBA pixels into the process-wide
+  `browser-frames` store, and announces them with a `FrameReady` event
+  carrying only the store name (zero-copy rule); the iced shell pulls the
+  frame and renders it in the viewport via `Handle::from_rgba` (no codec in
+  the path). A loading placeholder shows the tab URL until the first frame
+  lands. The same frame backs driver capture (see the automation bullet).
 - Split-process mode is a **thread today**, not a real process. The wire
-  format is already process-safe; the process split is the next milestone.
+  format is already process-safe. The real split is an **integration task,
+  not a build task**: Servo ships a default-on `multiprocess` cargo feature
+  with its own content-process machinery (`ipc-channel` handshake, `gaol`
+  sandbox profiles), so per ADR-0001 we enable and wire that rather than
+  hand-rolling a parallel split. Note the cargo feature alone is not enough:
+  Servo's runtime preference (`opts.multiprocess`) defaults to `false` and our
+  adapter never sets it, so content runs in-process today. Servo hard-exits on
+  platforms it cannot contain (Windows, Android, iOS, ARM/RISC-V targets) —
+  mirror that honestly, never imply parity.
 - `sandbox.os_policy` is **declared but unenforced**. Platform modules
   report `None` for containment; the broker surfaces an uncontained session.
 - `os/windows.rs` is **not written yet**. Unimplemented OSes select
@@ -108,19 +128,33 @@ back; every inbound event passes `browser-sandbox` validation.
 - **Logging is in place** (`log` facade + `env_logger`, `ROWSER_LOG`-gated);
   media playback is **not implemented** — it is specified in
   [`docs/explanation/architecture.md`](docs/explanation/architecture.md)
-  as Servo's GStreamer stack with hardware-decode preference, exposed only
-  through the engine adapter when that lands.
+  as Servo's GStreamer stack with hardware-decode preference, delegated to
+  the engine adapter.
 - OpenBSD has **source support but is never build-verified**: rustup does
   not distribute its std on stable (Tier-3) and `-Z build-std` is nightly,
   which the stable-only rule forbids. Keep the selectors and pledge/unveil
   primitives in `browser-platform` honest and documented, but do not add
   OpenBSD to the build matrix or scripts — untested means labelled
   untested, never silently claimed as supported.
-- Automation (ADR-0006) is **declared and gated, not wired to a driver
-  protocol**: the `automation.enabled` toggle (off by default, Security
-  tier) and the `browser-protocol::Request` family exist and are validated;
-  WebDriver is the chosen standard (the engine ships its server),
-  and CDP-style control plus frame capture wait for the Servo adapter.
+- Automation (ADR-0006) is **declared, gated, served for capture, and wired to
+  a standard driver protocol**: the `automation.enabled` toggle (off by
+  default, Security tier) and the `browser-protocol::Request` family exist and
+  are validated; WebDriver is the chosen standard. `--webdriver-port <PORT>`
+  (`servo` feature) starts Servo's own WebDriver server behind the adapter
+  (`src/webdriver.rs`): the engine loop drains driver commands alongside
+  broker commands, acks input events per the message contract, and refuses
+  `NewWindow` in v1 (view ids belong to the broker's allocation). Dialog
+  tracking, script-evaluation interrupts, and real window geometry are
+  documented v1 gaps. The toggle is declared on whenever the server runs, so
+  reports never understate a session. `Request::CaptureFrame` remains served:
+  each request carries its own reply channel (ADR-0006, Servo's embedder
+  pattern) and the broker answers exactly once on it — `Reply::Ok` with the
+  store descriptor of the frame the engine last announced for that view
+  (consumed on answer, so a capture is never served twice),
+  `Reply::Unavailable` when it has not painted yet, or `Reply::Refused` when
+  the gate is off or the view is unknown. The typed seam still has no caller
+  outside this repo, so its descriptor reaches the caller in-process rather
+  than over the wire.
 - **URLs are validated fail-closed at the broker**: every URL the address
   bar or automation path asks the broker to load passes
   `browser-sandbox::validate_navigable_url` first — absolute `http`/`https`
@@ -129,6 +163,8 @@ back; every inbound event passes `browser-sandbox` validation.
   `Shell::navigate` returns `false`, no command on the wire).
 
 ## Validation
+
+These commands are run by the **user**, not the agent (hard rule 7).
 
 Host-architecture loop (fast):
 
@@ -142,6 +178,8 @@ cross-target matrix never pay for the Servo tree. To compile or test it:
 ```sh
 cargo build -p browser-engine-servo --features servo   # ~2100 crates; slow
 cargo run -p browser-entry --features servo -- --servo-url https://example.com
+# add --screenshot-out /tmp/shot.ppm to write the last frame as a PPM
+# add --webdriver-port <PORT> to host Servo's WebDriver server for external drivers
 ```
 
 Servo comes from crates.io; there is no local Servo tree to build. Build

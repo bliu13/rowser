@@ -86,8 +86,11 @@ multiplexing that the real adapter requires and that no std channel offers.
 The same typed-channel architecture is the sanctioned automation seam: an
 external driver (test harness or LLM) reaches the browser through
 `Shell::with_channels` + the engine's channel endpoints, speaking
-`browser-protocol` messages. Headless CI smoke tests use this today. The shape of external control is
-decided in ADR-0006: the same typed seam is the control plane, WebDriver is
-the standard protocol (the engine already ships its server), and CDP-style
-control plus frame capture wait for the Servo adapter — deciding that shape
-before rendering exists would be speculative.
+`browser-protocol` messages; headless CI smoke tests use this today. The
+shape of external control is decided in ADR-0006: the same typed seam is
+the control plane, WebDriver is the standard protocol (the engine ships its
+server), and CDP-style control waits for rendering to justify a surface.
+Frame capture is served from the frame store: the shell answers with the
+`FrameHandle` of the frame the engine announced, consumed on answer, and the
+answer travels back on a channel the request carries (ADR-0006) — one shape
+across threads and processes.

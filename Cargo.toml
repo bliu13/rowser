@@ -6,6 +6,7 @@ members = [
   "crates/browser-platform",
   "crates/browser-core",
   "crates/browser-sandbox",
+  "crates/browser-frames",
   "crates/browser-engine-servo",
   "crates/shell-iced",
   "crates/browser-entry",
@@ -48,6 +49,13 @@ env_logger = "0.11"
 # waker with broker commands on one thread without polling.
 crossbeam-channel = "0.5"
 
+# Refcounted byte buffers for the frame seam: `browser-frames` stores frame
+# pixels as `Bytes`, so a frame passed between engine, shell and UI shares one
+# allocation instead of being copied per frame. Every build that uses the frame
+# path already links `bytes` (iced for the UI, Servo's HTTP stack for the
+# engine) and cargo unifies the version, so this adds no compilation cost.
+bytes = "1"
+
 # Internal crates: versioned path deps so cargo-deny sees them as pinned
 # workspace crates, not unversioned "wildcard" dependencies.
 browser-protocol = { path = "crates/browser-protocol", version = "0.1.0" }
@@ -55,6 +63,7 @@ browser-config = { path = "crates/browser-config", version = "0.1.0" }
 browser-platform = { path = "crates/browser-platform", version = "0.1.0" }
 browser-core = { path = "crates/browser-core", version = "0.1.0" }
 browser-sandbox = { path = "crates/browser-sandbox", version = "0.1.0" }
+browser-frames = { path = "crates/browser-frames", version = "0.1.0" }
 browser-engine-servo = { path = "crates/browser-engine-servo", version = "0.1.0" }
 shell-iced = { path = "crates/shell-iced", version = "0.1.0" }
 

@@ -1,0 +1,25 @@
+[package]
+name = "browser-frames"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+# Not published to crates.io: internal frame-store crate, and its API is
+# coupled to the protocol's frame lifecycle.
+publish = false
+
+# Dependencies are kept minimal: this is the seam the engine writes rendered
+# pixels through and the shell reads them back out of, in both the stub and
+# the real-adapter builds. The `log` facade (backend installed by the binary)
+# matches every other library crate in the workspace; `bytes` is the one
+# data-type dep, and it is what makes the seam cheap: frame pixels are
+# refcounted, so engine, shell and UI hold the same buffer instead of copying
+# it per frame. No build pays extra for it — every configuration that uses
+# this crate already links `bytes` (iced for the UI, Servo's HTTP stack for
+# the engine), and cargo unifies the version, so there is no second copy.
+[dependencies]
+log = { workspace = true }
+bytes = { workspace = true }
+
+[lints]
+workspace = true

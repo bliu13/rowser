@@ -40,10 +40,12 @@ graph TB
     end
     proto["browser-protocol"]
     platform["browser-platform"]
+    frames["browser-frames (process-wide frame store)"]
 
     shell --> core
     shell --> sandbox
     shell --> engine
+    shell --> frames
     core --> proto
     core --> config
     sandbox --> proto
@@ -51,6 +53,7 @@ graph TB
     sandbox --> platform
     engine --> proto
     engine --> config
+    engine --> frames
     shell -.->|"typed channels"| proto
     proto -.->|"typed channels"| engine
 ```
@@ -58,11 +61,29 @@ graph TB
 Trust flows inward; **content is hostile on the way back** — every inbound
 event passes sandbox validation before the broker applies it.
 
+Rendered frames never ride the event channel: the engine publishes RGBA
+pixels into the process-wide `browser-frames` store and announces them with a
+`FrameReady` event carrying only the store name; the shell pulls the frame
+when it needs to render. Same process today, so this is a plain shared store;
+the store name is already an IPC-safe descriptor, so the split into separate
+processes moves the pixels behind a shared-memory handle without a protocol
+change.
+
 The same channel seam is the browser's automation surface: an external
 driver (test harness or LLM) reaches the shell through injected channels and
 speaks `browser-protocol` messages. `crates/browser-entry/tests/headless_smoke.rs`
 is the headless CI smoke test that proves this path works without a display
 (see ADR-0005; the control protocol decision is ADR-0006).
+
+State reads that need an answer (`Request::CaptureFrame`) carry their own
+reply channel (ADR-0006), following Servo's embedder pattern: the request
+_is_ the correlation, so there is no request-id bookkeeping and the same
+shape works unchanged across threads and processes. The answer is a
+`FrameHandle` descriptor naming the frame-store entry, so capture obeys the
+same zero-copy rule as rendering: pixels never ride the channel. A capture
+is answered once per frame — the descriptor is consumed, so a repeat request
+for the same frame gets `Reply::Unavailable`, distinct from `Reply::Refused`
+(the gate is off, or the view was never issued).
 
 ## Media delegation
 
@@ -114,6 +135,9 @@ Audit rule: "what happens on OS X" = one selector line + one file.
 
 `sandbox.os_policy` unenforced; split mode is a thread; `os/windows.rs`
 unwritten; OpenBSD source-compatible but untested (no stable rustup std);
-media playback unimplemented (specified in [Media delegation](#media-delegation)
-above as Servo's GStreamer stack, hardware-decode preferred, software
-fallback mandatory).
+automation declared and gated; frame capture served over the request's reply
+channel, with Servo's WebDriver server available behind `--webdriver-port`
+(ADR-0006); no CDP-style DOM or network surface yet;
+media playback unimplemented (specified in
+[Media delegation](#media-delegation) above as Servo's GStreamer stack,
+hardware-decode preferred, software fallback mandatory).

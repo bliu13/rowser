@@ -64,6 +64,21 @@ fn controlled_session(
   (shell, command_rx, event_tx)
 }
 
+/// Build a capture request plus the receiver its answer comes back on, so an
+/// assertion is made against what a driver would really observe (ADR-0006).
+fn capture_request(
+  id: browser_protocol::ViewId,
+) -> (
+  browser_protocol::Request,
+  Receiver<browser_protocol::Reply<browser_protocol::FrameHandle>>,
+) {
+  let (reply_tx, reply_rx) = crossbeam_channel::unbounded();
+  (
+    browser_protocol::Request::CaptureFrame { id, reply: reply_tx },
+    reply_rx,
+  )
+}
+
 /// An automation-enabled session driven the way a driver would drive it:
 /// open a tab (CreateView on the wire), receive the engine's navigation echo,
 /// title, load completion, and a permission request — then request a frame
@@ -138,9 +153,100 @@ fn automation_enabled_session_drives_tabs_end_to_end() {
   assert!(command_rx.try_recv().is_err(), "events must not emit commands");
 
   // The gate is on: the driver may capture the frame of the tab it was
-  // given — but never a view the broker did not create.
-  assert!(shell.handle_request(browser_protocol::Request::CaptureFrame { id }));
-  assert!(!shell.handle_request(browser_protocol::Request::CaptureFrame { id: 9_999 }));
+  // given — but never a view the broker did not create. The two outcomes are
+  // distinct answers, not one absence (ADR-0006): the tab was allowed to be
+  // asked about and has nothing to report yet, while an unknown view is a
+  // refusal.
+  let (request, reply_rx) = capture_request(id);
+  assert!(shell.handle_request(request), "the answer must be delivered");
+  assert_eq!(
+    reply_rx.recv().expect("a reply"),
+    browser_protocol::Reply::Unavailable,
+    "this tab has not painted a frame yet, so the capture has nothing to describe"
+  );
+  let (request, reply_rx) = capture_request(9_999);
+  assert!(shell.handle_request(request));
+  assert_eq!(
+    reply_rx.recv().expect("a reply"),
+    browser_protocol::Reply::Refused,
+    "a view the broker never issued is refused, not merely unanswered"
+  );
+}
+
+/// The capture path, joined end to end: the engine paints and publishes a
+/// frame, the shell renders it, and a driver capture of the same view comes
+/// back as a store descriptor rather than pixels in-band (ADR-0006 zero-copy
+/// rule). Deterministic — the test plays the engine.
+#[test]
+fn capture_serves_the_frame_the_engine_published() {
+  let (mut shell, _command_rx, event_tx) = controlled_session(true);
+  let id = shell.open_tab("https://example.com").expect("navigable URL opens");
+
+  // Nothing painted yet: a capture has no frame to describe, and says so.
+  let (request, reply_rx) = capture_request(id);
+  assert!(shell.handle_request(request));
+  assert_eq!(reply_rx.recv().expect("a reply"), browser_protocol::Reply::Unavailable);
+
+  let name = "capture-e2e".to_string();
+  let pixel = [10u8, 20, 30, 255];
+  assert!(browser_frames::put(&name, 1, 1, pixel.to_vec()));
+  event_tx
+    .send(browser_protocol::Event::FrameReady {
+      id,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: name.clone(),
+        size: 4,
+      },
+    })
+    .expect("inject event");
+  shell.pump_events();
+
+  // The same pixels the UI renders are what the driver is handed, as a
+  // descriptor naming the store entry.
+  assert_eq!(shell.frame(id).expect("frame").pixels, pixel.to_vec());
+  let (request, reply_rx) = capture_request(id);
+  assert!(shell.handle_request(request));
+  match reply_rx.recv().expect("a reply") {
+    browser_protocol::Reply::Ok(browser_protocol::FrameHandle::SharedMemory { size, .. }) => {
+      assert_eq!(size, 4)
+    }
+    other => panic!("expected a descriptor, got {other:?}"),
+  }
+  browser_frames::remove(&name);
+}
+
+/// A `FrameReady` event must carry the pixels from the process-wide frame
+/// store into the shell: the event names a store entry, the shell pulls it,
+/// and the frame is then available for rendering. Fully deterministic — the
+/// test plays the engine and injects the event by hand.
+#[test]
+fn frame_ready_stores_the_frame_for_rendering() {
+  let (mut shell, _command_rx, event_tx) = controlled_session(false);
+  let id = shell.open_tab("https://example.com").expect("navigable URL opens");
+
+  // No frame yet: the UI would show the loading placeholder.
+  assert!(shell.frame(id).is_none(), "a fresh tab has no frame");
+
+  // The engine paints and publishes a 1x1 white frame under a store name,
+  // then announces it. Pixels ride the store, not the event (zero-copy rule).
+  let name = "smoke-frame".to_string();
+  let pixel = [255u8, 255, 255, 255];
+  assert!(browser_frames::put(&name, 1, 1, pixel.to_vec()));
+  event_tx
+    .send(browser_protocol::Event::FrameReady {
+      id,
+      handle: browser_protocol::FrameHandle::SharedMemory {
+        name: name.clone(),
+        size: 4,
+      },
+    })
+    .expect("inject event");
+  shell.pump_events();
+
+  let frame = shell.frame(id).expect("the frame must be stored under its name");
+  assert_eq!((frame.width, frame.height), (1, 1));
+  assert_eq!(frame.pixels, pixel.to_vec());
+  browser_frames::remove(&name);
 }
 
 /// A hostile event naming an unknown tab must be rejected by the same
@@ -167,13 +273,18 @@ fn headless_session_refuses_driver_requests_by_default() {
     !browser_sandbox::automation_enabled(&config),
     "automation must be off by default"
   );
-  // Shape validation would pass for a known view; the feature gate is what
-  // refuses the driver.
-  let req = browser_protocol::Request::CaptureFrame { id: 0 };
-  assert!(browser_sandbox::validate_request(&req, |_| true));
-  assert!(
-    !browser_sandbox::automation_enabled(&config),
-    "gate must refuse regardless of request shape"
+
+  // The request is well-formed for a known view, so shape validation passes
+  // and the refusal can only come from the gate.
+  let (mut shell, _command_rx, _event_tx) = controlled_session(false);
+  let id = shell.open_tab("https://example.com").expect("navigable URL opens");
+  let (request, reply_rx) = capture_request(id);
+  assert!(browser_sandbox::validate_request(&request, |_| true));
+  assert!(shell.handle_request(request), "the refusal must be delivered");
+  assert_eq!(
+    reply_rx.recv().expect("a reply"),
+    browser_protocol::Reply::Refused,
+    "automation is off by default: the driver is refused, not ignored"
   );
 }
 
