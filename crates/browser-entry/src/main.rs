@@ -347,7 +347,13 @@ fn servo_url_main(url: &str, screenshot_out: Option<&str>, webdriver_port: Optio
     // applies for shell-hosted sessions).
     config.set(browser_config::AUTOMATION_ENABLED_KEY, true);
   }
-  let (to_engine, from_engine) = spawn(spawn_mode_for(&config), webdriver_port);
+  // Confinement is the caller's decision here too — the same AND that the
+  // broker shells apply (the sandbox.os_policy toggle × the mirrored
+  // availability matrix). The adapter keeps the last invariant: only content
+  // processes can be confined, so asking is safe in either topology.
+  let support = browser_sandbox::engine_sandbox_support();
+  let confine = browser_sandbox::content_confinement(&config, support);
+  let (to_engine, from_engine) = spawn(spawn_mode_for(&config), webdriver_port, confine);
   let id: browser_protocol::ViewId = 0;
   let _ = to_engine.send(browser_protocol::Command::CreateView {
     id,
