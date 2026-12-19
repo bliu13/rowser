@@ -233,9 +233,9 @@ fn ppm_from(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 /// Fold an announced frame into the session's latest-frame holder: resolve
-/// the store entry now and hold it by refcount, so a later engine eviction
-/// of that store entry cannot take the pixels away before the screenshot.
-/// Handles that name no store entry are left as "no frame yet".
+/// the store entry now and hold it by refcount, so a later repaint
+/// replacing the entry in place cannot take the pixels away before the
+/// screenshot. Handles that name no store entry are left as "no frame yet".
 #[cfg(feature = "servo")]
 fn keep_frame(slot: &mut Option<browser_frames::Frame>, handle: browser_protocol::FrameHandle) {
   if let browser_protocol::FrameHandle::SharedMemory { name, .. } = handle {
@@ -366,11 +366,11 @@ fn servo_url_main(url: &str, screenshot_out: Option<&str>, webdriver_port: Optio
   let mut title = String::new();
   // Latest frame the engine published for this session's view, resolved
   // from the store the moment its name is announced; `None` until the
-  // first paint lands. Holding the frame rather than its name matters: the
-  // engine evicts a view's previous frame on every subsequent paint, so a
-  // name remembered for later lookup could already be gone by screenshot
-  // time. The held pixels are a refcounted buffer, so eviction of the
-  // store entry cannot free them.
+  // first paint lands. Holding the frame rather than its name matters:
+  // every later repaint replaces the view's store entry in place, so a
+  // remembered name would resolve to whichever pixels landed last (and
+  // vanish entirely if the view closed). The held pixels are a refcounted
+  // buffer, so replacement of the store entry cannot free them.
   let mut frame: Option<browser_frames::Frame> = None;
   // The loop evaluates to the terminal load state: every break path yields
   // one, so there is no initial value to carry. The run exits non-zero on

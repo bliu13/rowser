@@ -21,12 +21,13 @@
 //! sharing one. Frames are exported through [`browser_frames`]: after every
 //! loop iteration each live view is painted and read back with
 //! `read_to_image` (which, per the double-buffered contract, returns the
-//! results even before `present()`), stored under a unique name, and
-//! announced to the broker as `Event::FrameReady`. The pixels themselves
-//! never cross the protocol channel — only the name and size do.
+//! results even before `present()`), stored under the view's stable
+//! frame-store name, and announced to the broker as `Event::FrameReady`.
+//! The pixels themselves never cross the protocol channel — only the name
+//! and size do.
 
 use super::webdriver;
-use super::{EVENT_QUEUE_CAPACITY, SpawnMode, next_frame_seq, push_with_backpressure};
+use super::{EVENT_QUEUE_CAPACITY, SpawnMode, push_with_backpressure};
 use browser_protocol::{Command, DEFAULT_VIEW_HEIGHT, DEFAULT_VIEW_WIDTH, Event, LoadState, PlaybackState, ViewId};
 use crossbeam_channel::{Receiver, Sender, select};
 use std::cell::RefCell;
@@ -92,10 +93,6 @@ pub(crate) struct ViewSurface {
   /// export the view's rendered frame (`paint_views`).
   pub(crate) context: Rc<SoftwareRenderingContext>,
   pub(crate) webview: WebView,
-  /// The name of this view's current frame in the process-wide frame store,
-  /// if any. Removed before the next frame is stored, so the store holds at
-  /// most one frame per live view.
-  pub(crate) frame_name: Option<String>,
 }
 
 /// Create the rendering context for one view at `size`, failing closed the
@@ -399,8 +396,7 @@ pub fn run(
 
     // Spin the loop once so Servo processes whatever the command triggered,
     // reap any view content closed during it, then paint the live views and
-    // export their frames. Frame names come from the process-wide sequence
-    // (`next_frame_seq`), so they stay unique across sessions too.
+    // export their frames under each view's stable store name.
     servo.spin_event_loop();
     reap_closed_views(&mut views, &id_by_view, &delegate, &mut selected);
     paint_views(&mut views, &delegate);
@@ -430,11 +426,10 @@ pub(crate) fn remove_view(
   let surface = views.remove(&id)?;
   let webview_id = surface.webview.id();
   id_by_view.borrow_mut().remove(&webview_id);
-  // Drop the view's frame from the store: nobody will read it again, and
-  // leaving it would leak pixels for every closed tab.
-  if let Some(name) = surface.frame_name {
-    browser_frames::remove(&name);
-  }
+  // Evict the view's frame from the store — the store's only eviction,
+  // since repaints replace the entry in place. Nobody will read it again,
+  // and leaving it would leak pixels for every closed tab.
+  browser_frames::remove(&frame_store_name(id));
   Some(webview_id)
 }
 
@@ -472,10 +467,10 @@ fn reap_closed_views(
 ///    returns the rendered results *even before* `present()` is called —
 ///    so we can export without presenting (there is no display to present
 ///    to in a headless run).
-/// 3. The pixels go into the process-wide frame store under a fresh name
-///    (`frame-{view_id}-{seq}`); the view's previous frame is then removed
-///    before the new one is announced, so the store holds at most one frame
-///    per live view.
+/// 3. The pixels go into the process-wide frame store under the view's
+///    stable name (`frame-{view_id}`), replacing whatever is stored there
+///    (latest wins) — so the store holds at most one frame per live view
+///    and a late consumer always resolves to the newest pixels.
 /// 4. A `FrameReady` event naming the frame is queued for the broker. The
 ///    event carries the name and byte size only — never the pixels.
 ///
@@ -500,21 +495,19 @@ fn paint_views(views: &mut HashMap<ViewId, ViewSurface>, delegate: &Rc<EngineDel
       // Nothing rendered yet; the next iteration retries.
       continue;
     };
-    let name = format!("frame-{id}-{}", next_frame_seq());
+    let name = frame_store_name(id);
     // Capture the dimensions before moving the pixels into the store.
     let (width, height) = (image.width(), image.height());
     // The image is already RGBA (read_framebuffer_to_image flips and
-    // returns one); move its bytes into the store.
+    // returns one); move its bytes into the store. `put` replaces the
+    // entry under this view's stable name in place, so the store stays at
+    // one frame per live view and every announced name resolves to the
+    // view's newest pixels, however far the consumer lags behind.
     if !browser_frames::put(&name, width, height, image.into_raw()) {
       // Only a malformed read could fail here; log and skip rather than
       // crashing the engine over one bad frame.
       log::warn!("could not export frame {name} for view {id}");
       continue;
-    }
-    // Bound the store: drop this view's previous frame before announcing
-    // the new one.
-    if let Some(previous) = surface.frame_name.replace(name.clone()) {
-      browser_frames::remove(&previous);
     }
     push_with_backpressure(
       &mut delegate.queue.borrow_mut(),
@@ -527,6 +520,15 @@ fn paint_views(views: &mut HashMap<ViewId, ViewSurface>, delegate: &Rc<EngineDel
       },
     );
   }
+}
+
+/// The frame-store name of view `id`. Stable per view: every repaint
+/// replaces this one entry in place, so a `FrameReady` announced for a live
+/// view always resolves — to that view's newest pixels — however far the
+/// consumer lags behind the engine. `remove_view` deletes the entry when
+/// the view closes, which is the store's only eviction.
+fn frame_store_name(id: ViewId) -> String {
+  format!("frame-{id}")
 }
 
 fn handle_command(
@@ -581,14 +583,7 @@ fn handle_command(
       // The newest view is what a driver session interacts with until the
       // driver selects another.
       *selected = Some(webview_id);
-      views.insert(
-        id,
-        ViewSurface {
-          context,
-          webview,
-          frame_name: None,
-        },
-      );
+      views.insert(id, ViewSurface { context, webview });
     }
     Command::Navigate { id, url } => {
       match (views.get(&id), Url::parse(&url)) {

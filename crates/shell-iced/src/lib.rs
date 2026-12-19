@@ -191,22 +191,22 @@ impl Shell {
   /// The descriptor names the frame store entry rather than carrying pixels,
   /// so the same response works unchanged once the topology is a real process
   /// split (ADR-0006). The handle is taken out of the shell's read cache and
-  /// given to the driver, which owns it until the next frame replaces it;
-  /// that is what makes a capture distinguishable from the frame still on
-  /// screen. A view with no frame yet (still loading, or a frame the store no
-  /// longer has) answers `Reply::Unavailable` — accepted, but nothing to
-  /// describe.
+  /// given to the driver; note that a repaint replaces the store entry in
+  /// place, so resolving it later yields the view's newest pixels rather
+  /// than exactly the announced frame — per-frame identity is the zero-copy
+  /// milestone's job. A view with no frame yet (still loading, or one whose
+  /// frame the store no longer has because the view closed) answers
+  /// `Reply::Unavailable` — accepted, but nothing to describe.
   fn capture_frame(&mut self, id: browser_protocol::ViewId, reply: ReplySender) -> bool {
     match self.captured.remove(&id) {
       Some(handle) if Self::descriptor_resolvable(&handle) => {
         log::debug!("served frame capture for view {id}");
         self.answer(reply, browser_protocol::Reply::Ok(handle))
       }
-      // No descriptor, or one naming a store entry the engine has since
-      // evicted (it drops a view's previous frame on its next paint, and
-      // that can happen between this frame's announcement and the capture):
-      // both answer "nothing to describe" rather than hand back a
-      // descriptor the driver cannot open.
+      // No descriptor, or one naming a store entry that no longer exists
+      // (the view closed between this frame's announcement and the
+      // capture): both answer "nothing to describe" rather than hand back
+      // a descriptor the driver cannot open.
       Some(_) => {
         log::debug!("frame capture for view {id}: its frame was evicted before the capture");
         self.answer(reply, browser_protocol::Reply::Unavailable)
@@ -401,11 +401,11 @@ impl Shell {
         browser_protocol::Event::FrameReady { id, handle } => {
           // Validation already ensured the view is known and the handle is
           // within size limits. Resolve the name against the frame store
-          // first: a name that is not there (engine bug, or a frame evicted
-          // before we got to it) is dropped rather than trusted, and the
-          // descriptor is remembered *only* if it resolved — a capture must
-          // never hand back a descriptor naming a frame the driver cannot
-          // open, which would be worse than reporting no frame at all.
+          // first: a name that is not there (engine bug, or the view closed
+          // in between) is dropped rather than trusted, and the descriptor
+          // is remembered *only* if it resolved — a capture must never hand
+          // back a descriptor naming a frame the driver cannot open, which
+          // would be worse than reporting no frame at all.
           let resolved = match &handle {
             browser_protocol::FrameHandle::SharedMemory { name, .. } => match browser_frames::get(name) {
               Some(frame) => {
@@ -966,8 +966,8 @@ mod tests {
     browser_frames::remove(name);
   }
 
-  /// A `FrameReady` naming a frame absent from the store (engine bug, or a
-  /// frame evicted before the shell got to it) is dropped, not trusted —
+  /// A `FrameReady` naming a frame absent from the store (engine bug, or
+  /// the view closed before the shell got to it) is dropped, not trusted —
   /// the tab keeps whatever frame it had.
   #[test]
   fn frame_ready_with_missing_name_is_dropped() {

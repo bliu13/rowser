@@ -27,7 +27,6 @@ use browser_config::{FeatureConfig, keys};
 use browser_protocol::{Command, Event};
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "servo")]
 pub mod servo_adapter;
@@ -47,25 +46,12 @@ const SPLIT_PROCESS_KEY: &str = keys::SPLIT_PROCESS;
 const STUB_FRAME_WIDTH: u32 = 2;
 const STUB_FRAME_HEIGHT: u32 = 2;
 
-/// Process-wide frame-name sequence: frame names embed this counter, so
-/// they stay unique across every engine session sharing one process. View
-/// ids and per-session counters restart at zero for each session, so a
-/// per-session counter alone would collide between concurrent sessions
-/// (tests spawn several stub workers at once).
-static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// The next frame-name sequence number. `Relaxed` suffices: uniqueness
-/// comes from the atomic fetch-add itself, not from ordering against other
-/// memory operations.
-fn next_frame_seq() -> u64 {
-  FRAME_SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Formats a stub frame name. The sequence is process-wide
-/// ([`next_frame_seq`]), so names stay unique across views, engine
-/// sessions, and lifetimes.
-fn stub_frame_name(id: u64, seq: u64) -> String {
-  format!("stub-frame-{id}-{seq}")
+/// Formats a stub frame name. The name is stable per view: the store holds
+/// one entry per live view and each repaint replaces it in place, so no
+/// sequence number is needed to keep names meaningful — see the
+/// `browser-frames` crate docs for the store's naming contract.
+fn stub_frame_name(id: u64) -> String {
+  format!("stub-frame-{id}")
 }
 
 /// Store one synthetic solid-colour frame for view `id` and return the
@@ -74,7 +60,7 @@ fn stub_frame_name(id: u64, seq: u64) -> String {
 /// grey — enough to prove the store round-trip without implying any
 /// rendering happened.
 fn stub_frame_event(id: u64) -> Option<Event> {
-  let name = stub_frame_name(id, next_frame_seq());
+  let name = stub_frame_name(id);
   let grey = [0x80u8; 4];
   let pixels: Vec<u8> = grey.iter().copied().cycle().take(16).collect();
   debug_assert_eq!(pixels.len(), (STUB_FRAME_WIDTH * STUB_FRAME_HEIGHT * 4) as usize);
@@ -161,7 +147,9 @@ impl EngineAdapter {
     let mut queue: VecDeque<Event> = VecDeque::with_capacity(EVENT_QUEUE_CAPACITY.min(64));
     // Each `CreateView` emits exactly one synthetic frame (mirroring the
     // real adapter's "one frame per paint" cadence at the smallest scale);
-    // name uniqueness is the process-wide sequence, not a per-run counter.
+    // names are stable per view, so concurrent workers that reuse an id
+    // share one store entry — harmless, since every stub frame is identical
+    // grey.
     while let Ok(cmd) = self.from_shell.recv() {
       match cmd {
         Command::CreateView { id, url, .. } => {
@@ -649,9 +637,10 @@ mod tests {
   /// resolve the name it carries.
   #[test]
   fn stub_frame_is_stored_under_its_name() {
-    // The announced name comes from the process-wide sequence, so it is
-    // unique by construction: no residue from earlier runs can exist, and
-    // the store must hold exactly what the event names.
+    // The name is stable per view (`stub-frame-42`): a `put` replaces any
+    // residue in place, so the store holds exactly what the event names.
+    // The test removes the entry afterwards so it cannot leak into other
+    // tests sharing the process-wide store.
     let event = stub_frame_event(42).expect("the stub frame must be announced");
     let name = match event {
       Event::FrameReady {

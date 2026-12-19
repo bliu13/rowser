@@ -2,12 +2,13 @@
 //! engine (which produces frames) and the shell (which displays them).
 //!
 //! The engine paints a view into its rendering context, reads the pixels
-//! out (`read_to_image`), and `put`s them here under a unique name; it then
-//! sends the shell an `Event::FrameReady` carrying only that name. The shell
-//! `get`s the pixels back out. This keeps raw pixel data out of the protocol
-//! channel (which carries names and sizes only) and out of the broker's
-//! state (which tracks tabs, not pixels) — the store is the single place
-//! frame bytes live, shared in-process between the two sides of the seam.
+//! out (`read_to_image`), and `put`s them here under the view's stable
+//! name; it then sends the shell an `Event::FrameReady` carrying only that
+//! name. The shell `get`s the pixels back out. This keeps raw pixel data
+//! out of the protocol channel (which carries names and sizes only) and
+//! out of the broker's state (which tracks tabs, not pixels) — the store
+//! is the single place frame bytes live, shared in-process between the
+//! two sides of the seam.
 //!
 //! Why not shared memory / GPU handles? That is the eventual zero-copy
 //! design (a `FrameHandle` over DMA-BUF / IOSurface / DXGI); the name-keyed
@@ -17,10 +18,11 @@
 //!
 //! Threading: every operation is `Send + Sync` (the mutex serializes access)
 //! because the engine writes from its worker thread while the shell reads
-//! from the UI thread. Names are owned by the engine and are unique per
-//! frame; the store never evicts on its own — the engine removes a view's
-//! previous frame before inserting the next, which is what bounds memory to
-//! roughly one frame per live view.
+//! from the UI thread. Names are owned by the engine and stable per view:
+//! a repaint replaces the view's entry in place (latest wins), so a late
+//! consumer always resolves to the newest pixels, and `remove` runs when a
+//! view closes — which is what bounds memory to roughly one frame per live
+//! view.
 //!
 //! Frames cross the seam by share, not copy: pixel buffers are refcounted
 //! ([`bytes::Bytes`]), so the engine's store entry, the shell's read cache
@@ -110,8 +112,9 @@ pub fn get(name: &str) -> Option<Frame> {
 }
 
 /// Remove a stored frame by name, freeing its pixels. Returns whether a
-/// frame was actually removed. The engine calls this before putting a view's
-/// next frame, which is what keeps the store at one frame per live view.
+/// frame was actually removed. The engine calls this when a view closes;
+/// in-place replacement on repaint is what otherwise keeps the store at
+/// one frame per live view.
 pub fn remove(name: &str) -> bool {
   lock_store().remove(name).is_some()
 }
