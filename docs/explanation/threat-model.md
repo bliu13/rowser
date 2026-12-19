@@ -18,13 +18,13 @@ saying so is what keeps security work honest.
 
 | Adversary                                      | Capability                                             | Our response                                                                                                                                                                                                   |
 |:-----------------------------------------------|:-------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **Remote web content** (malicious page/script) | Runs arbitrary JS/Wasm in the engine                   | Engine (Servo) memory safety + hostile-input validation on every inbound event + process isolation (split mode) + kernel sandboxing once enforced                                                              |
-| **Compromised content process**                | Full control of engine code                            | Broker treats all content as hostile: unknown-view rejection, bounds/size limits, permission grants only via broker, kernel sandbox confines the blast radius                                                  |
+| **Remote web content** (malicious page/script) | Runs arbitrary JS/Wasm in the engine                   | Engine (Servo) memory safety + hostile-input validation on every inbound event + process isolation (split mode) + kernel sandboxing where the platform supports it (gated on toggle and availability)          |
+| **Compromised content process**                | Full control of engine code                            | Broker treats all content as hostile: unknown-view rejection, bounds/size limits, permission grants only via broker, the kernel sandbox (where available) confines the blast radius                            |
 | **Compromised broker/shell**                   | UI code execution                                      | Out of scope for containment (we defend _from_ it structurally: policy lives in small audited crates, shell holds no secrets)                                                                                  |
 | **Network attacker**                           | MITM, spoofed servers                                  | Standard TLS/cert validation (engine's job); HTTP/3 is a feature toggle, not a security boundary                                                                                                               |
 | **Local attacker / other apps**                | Same-user processes                                    | Deployment environment matters: Flatpak/Snap/container confinement is the distro's layer, detected and reported, not provided by us                                                                            |
 | **Supply chain**                               | Malicious dependency                                   | cargo-deny (advisories, licenses, sources); minimal popular deps; `Cargo.lock` committed                                                                                                                       |
-| **Codec / GPU driver bugs**                    | Malicious media bitstream reaching a decoder or driver | Decode runs inside the sandboxed content process, never in the broker; hardware and software decode paths are both contained by the same kernel sandbox ([media delegation](architecture.md#media-delegation)) |
+| **Codec / GPU driver bugs**                    | Malicious media bitstream reaching a decoder or driver | Design intent (playback unimplemented): decode runs in the content process, never the broker, confined by the same kernel sandbox where supported ([media delegation](architecture.md#media-delegation))       |
 
 ## Explicitly out of scope
 
@@ -57,6 +57,7 @@ saying so is what keeps security work honest.
 - **Logs never carry content**: validation rejections log view ids and event
   kinds, never URLs or payloads — a log file must not become a user-data
   leak.
-- **Media is contained, not trusted**: codecs and GPU drivers run on
-  content-derived bitstreams inside the sandboxed content process; the
-  broker never touches decode state.
+- **Media is contained, not trusted**: playback is unimplemented today,
+  but the design confines it — codecs and GPU drivers will run on
+  content-derived bitstreams inside the content process, kernel-confined
+  where the platform supports it; the broker never touches decode state.

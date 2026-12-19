@@ -112,10 +112,11 @@ sinks, or device enumeration.
 Hardware decode is preferred (VA-API/VDPAU on Linux, VideoToolbox on macOS,
 Media Foundation on Windows) with a mandatory software-decode fallback;
 the engine's backend selects the element. Codec libraries and GPU drivers
-are untrusted C surfaces fed content-derived bitstreams, so decode runs
-inside the sandboxed content process — contained by the same isolation and
-kernel sandbox as everything else, never trusted by the broker (see
-[`threat-model.md`](threat-model.md)).
+are untrusted C surfaces fed content-derived bitstreams, so decode is
+designed to run inside the content process — contained by the same process
+isolation and, where the platform supports it, the kernel sandbox — and
+never trusted by the broker (playback itself is unimplemented; see
+[Known gaps](#known-gaps) and [`threat-model.md`](threat-model.md)).
 
 ## Level 3 — Components (browser-platform)
 
