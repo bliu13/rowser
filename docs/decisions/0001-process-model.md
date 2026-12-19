@@ -1,7 +1,7 @@
 # 1. Process model: single process now, split broker at the same boundary
 
-**Status:** accepted (split topology wired through Servo's multiprocess
-machinery; containment enforcement pending)
+**Status:** accepted (topology and enforcement both wired; enforcement is
+gated on per-platform availability and the `sandbox.os_policy` toggle)
 
 ## Context
 
@@ -96,6 +96,19 @@ store's crossing strategy.
 
 ## Revision history
 
+- **Enforcement wired, gated on availability**: decision item 3's plumbing
+  landed. `SpawnMode::Split` plus the `sandbox.os_policy` toggle plus a
+  containment primitive for this OS+ISA pair now drive Servo's own sandbox
+  profiles (`opts.sandbox`): the shell decides —
+  `browser_sandbox::content_confinement` ANDs the toggle with the mirrored
+  availability matrix, because the engine crate cannot see the platform
+  layer — and the adapter only applies confinement where content really
+  runs in its own process. The gate is fail-closed in both directions:
+  intent without a primitive would panic Servo's content process at sandbox
+  activation outside its gaol-backed set, and availability without intent
+  would override the user's toggle. Reports state availability, intent,
+  topology, and engine ability as separate claims; the feature table marks
+  both keys enforced now that code reads them.
 - **Process split wired (topology only)**: `SpawnMode::Split` now sets
   Servo's runtime preference (`opts.multiprocess = true`) in builds with the
   `servo` feature, so Servo spawns real content processes through its own

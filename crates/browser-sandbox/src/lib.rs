@@ -86,11 +86,30 @@ pub fn sandbox_status() -> Option<browser_platform::SandboxPrimitive> {
 /// has no profile to contain with there).
 ///
 /// This answers what the engine *could* be contained with once content runs
-/// in its own process — availability, never enforcement. A session is
-/// uncontained until the process split lands and actually drives the
-/// profile; reports must keep those two statements apart.
+/// in its own process — availability, never enforcement. Enforcement has its
+/// own switch: [`content_confinement`] combines this answer with the
+/// `sandbox.os_policy` toggle; reports must keep availability, intent, and
+/// enforcement distinct.
 pub fn engine_sandbox_support() -> Option<browser_platform::SandboxPrimitive> {
   browser_platform::engine_sandbox_support()
+}
+
+/// Whether this session should ask the engine to confine its content
+/// processes with kernel policy.
+///
+/// Two independent gates, both required — fail-closed in both directions:
+/// - the `sandbox.os_policy` toggle is on (user intent), and
+/// - this OS+ISA pair actually has a containment primitive (the mirrored
+///   engine matrix answers `Some` — availability).
+///
+/// Intent alone would be dangerous: Servo's content process panics at
+/// sandbox activation on platforms outside its gaol-backed profile set, so
+/// enabling there trades a contained session for a dead one. Availability
+/// alone would overstate: the toggle is the user's decision to make.
+/// The availability answer is passed in rather than queried here so tests
+/// can exercise both gates on every platform.
+pub fn content_confinement(config: &FeatureConfig, support: Option<browser_platform::SandboxPrimitive>) -> bool {
+  config.is_enabled(keys::OS_POLICY) && support.is_some()
 }
 
 /// Whether the current OS can spawn a reduced-privilege content process that
@@ -553,5 +572,28 @@ mod tests {
       // Formatting pins that the answer is always a known variant.
       let _ = format!("{primitive:?}");
     }
+  }
+
+  /// Confinement is the AND of user intent (the toggle) and availability
+  /// (the mirrored matrix), evaluated purely so every platform can test both
+  /// gates: intent without a primitive must never enable it — Servo's
+  /// content process panics activating sandbox outside its profile set —
+  /// and a primitive without intent must never claim it.
+  #[test]
+  fn confinement_requires_both_intent_and_availability() {
+    let mut config = FeatureConfig::with_defaults();
+    // Defaults: the toggle is on, so a supported pair confines and an
+    // unsupported one does not.
+    assert!(content_confinement(
+      &config,
+      Some(browser_platform::SandboxPrimitive::SeccompNamespaces)
+    ));
+    assert!(!content_confinement(&config, None));
+    // Toggle off: no primitive ever confines, even where one exists.
+    assert!(config.set(keys::OS_POLICY, false));
+    assert!(!content_confinement(
+      &config,
+      Some(browser_platform::SandboxPrimitive::Seatbelt)
+    ));
   }
 }

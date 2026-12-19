@@ -230,8 +230,15 @@ impl EngineAdapter {
 /// With the `servo` feature, `InProcess` runs Servo single-process on the
 /// worker thread while `Split` turns on Servo's own content-process
 /// machinery (`opts.multiprocess`): web content then runs in real child
-/// processes. Those processes are unsandboxed today — kernel containment
-/// (`opts.sandbox`) lands with enforcement, not topology (ADR-0001).
+/// processes.
+///
+/// `confine` is the caller's decision — the shell gates it on the
+/// `sandbox.os_policy` toggle and the mirrored availability matrix (see
+/// `browser_sandbox::content_confinement`) — asking Servo to drive its
+/// kernel sandbox profiles for those content processes. The engine crate
+/// cannot see the platform layer, so the decision arrives pre-made; the
+/// adapter keeps the last invariant local (only content processes can be
+/// confined). ADR-0001.
 ///
 /// `webdriver_port`, when `Some`, asks the real adapter to start Servo's
 /// WebDriver HTTP server on that port so external drivers can drive the
@@ -241,7 +248,7 @@ impl EngineAdapter {
 /// Both variants hand back the same endpoint pair, so callers cannot tell the
 /// topology by inspection: that is the property that lets the two modes share
 /// one codebase.
-pub fn spawn(mode: SpawnMode, webdriver_port: Option<u16>) -> (Sender<Command>, Receiver<Event>) {
+pub fn spawn(mode: SpawnMode, webdriver_port: Option<u16>, confine: bool) -> (Sender<Command>, Receiver<Event>) {
   let (to_engine, from_shell) = crossbeam_channel::unbounded();
   let (to_shell, from_engine) = crossbeam_channel::unbounded();
   // Log the topology decision: it is a security-relevant state transition
@@ -253,12 +260,13 @@ pub fn spawn(mode: SpawnMode, webdriver_port: Option<u16>) -> (Sender<Command>, 
     // engine runs on one dedicated worker thread; the waker pings its event
     // loop from whatever thread Servo calls it on. The broker never blocks
     // on it: commands and events cross only through these channels.
-    // `mode` decides Servo's own topology: Split asks for content processes.
-    std::thread::spawn(move || servo_adapter::run(to_shell, from_shell, webdriver_port, mode));
+    // `mode` decides Servo's own topology: Split asks for content processes;
+    // `confine` asks Servo to sandbox them (the caller has already gated it).
+    std::thread::spawn(move || servo_adapter::run(to_shell, from_shell, webdriver_port, mode, confine));
   }
   #[cfg(not(feature = "servo"))]
   {
-    let _ = mode;
+    let _ = (mode, confine);
     // The stub engine has no Servo to drive, so it cannot host a WebDriver
     // server. The entry point rejects `--webdriver-port` before spawn in this
     // build, so a port here would be a caller bug — say so rather than drop
@@ -392,7 +400,7 @@ mod tests {
   #[test]
   fn both_modes_return_working_channels() {
     for mode in [SpawnMode::InProcess, SpawnMode::Split] {
-      let (to_engine, from_engine) = spawn(mode, None);
+      let (to_engine, from_engine) = spawn(mode, None, false);
       to_engine
         .send(Command::Navigate {
           id: 1,
@@ -432,7 +440,7 @@ mod tests {
   /// synthetic frame so the stub exercises the frame-export path.
   #[test]
   fn create_view_reports_url_and_load_state() {
-    let (to_engine, from_engine) = spawn(SpawnMode::InProcess, None);
+    let (to_engine, from_engine) = spawn(SpawnMode::InProcess, None, false);
     to_engine
       .send(Command::CreateView {
         id: 3,
@@ -482,7 +490,7 @@ mod tests {
   /// erroring or deadlocking the worker.
   #[test]
   fn unimplemented_commands_are_accepted_without_events() {
-    let (to_engine, from_engine) = spawn(SpawnMode::InProcess, None);
+    let (to_engine, from_engine) = spawn(SpawnMode::InProcess, None, false);
     let bounds = browser_protocol::Bounds {
       x: 0,
       y: 0,
@@ -723,7 +731,7 @@ mod tests {
   /// more than capacity events per drain.
   #[test]
   fn navigate_flood_is_bounded() {
-    let (to_engine, from_engine) = spawn(SpawnMode::InProcess, None);
+    let (to_engine, from_engine) = spawn(SpawnMode::InProcess, None, false);
     for i in 0..(EVENT_QUEUE_CAPACITY * 2) {
       to_engine
         .send(Command::Navigate {

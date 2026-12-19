@@ -28,8 +28,10 @@ A checked box means the switch is **enforced**: some code path reads that key
 and acting on it. An unchecked box labelled `planned` means the feature is
 declared, but nothing reads it yet — flipping it changes no behaviour
 (overrides are session-only until config persistence lands). Read that
-column as a promise, not a claim: the split-process and OS-sandbox rows are
-roadmap items
+column as a promise, not a claim: enforcement is also gated by platform
+and build — the split-process and OS-sandbox rows are enforced where
+Servo's machinery and the mirrored availability matrix allow, and reports
+keep availability and enforcement distinct
 ([architecture.md §Known gaps](../explanation/architecture.md#known-gaps),
 [ADR-0001](../decisions/0001-process-model.md)). The declaration itself is
 the source of truth for which rows are `planned` (`Feature::status` in

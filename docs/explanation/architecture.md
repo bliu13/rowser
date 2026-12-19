@@ -27,9 +27,9 @@ multiprocess machinery re-execs the binary with `--content-process <token>`
 for each child, and both entry binaries dispatch that pair before any shell
 startup. The stub build still runs both modes as threads. Concurrency is OS
 threads + typed channels (ADR-0005): the broker's seam carries only protocol
-messages; content processes sit behind Servo's own IPC. Those processes are
-unsandboxed today — containment enforcement is a separate switch (see Known
-gaps).
+messages; content processes sit behind Servo's own IPC. Whether they are
+kernel-confined depends on the `sandbox.os_policy` toggle and this OS+ISA
+pair having a profile — enforcement is gated on both (see Known gaps).
 
 ```mermaid
 graph TB
@@ -140,8 +140,9 @@ The two axes meet in exactly one place — `engine_sandbox_support()`, plain
 code over the OS module's engine answer and the ISA module's support fact —
 mirroring Servo's content-process containment matrix (gaol on x86-64 Linux,
 Seatbelt on x86-64 macOS, nothing elsewhere — every aarch64 target included)
-without ever mixing axes into one cfg predicate. Availability only:
-enforcement lands with the process split.
+without ever mixing axes into one cfg predicate. This axis answers
+availability; enforcement is a separate gated decision (`content_confinement`:
+toggle AND availability, applied only to real content processes).
 
 ## Why
 
@@ -157,10 +158,11 @@ enforcement lands with the process split.
 
 ## Known gaps
 
-`sandbox.os_policy` unenforced — Servo's split content processes exist but
-are unsandboxed until enforcement lands (the stub build's split is still a
-thread); Windows reports no
-containment on either axis (`os/windows.rs` names the OS truthfully but
+`sandbox.os_policy` enforcement is wired but platform-gated: split content
+is confined only when the toggle is on and the mirrored matrix has a profile
+for that OS+ISA pair (today: x86-64 Linux and x86-64 macOS); everywhere else
+it stays unsandboxed, and the stub build's split is still a thread; Windows
+reports no containment on either axis (`os/windows.rs` names the OS truthfully but
 drives nothing — Servo has no Windows profile at all); OpenBSD source-compatible but
 untested (no stable rustup std); automation declared and gated; frame
 capture served over the request's reply channel, with Servo's WebDriver

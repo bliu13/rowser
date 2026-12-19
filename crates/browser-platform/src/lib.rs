@@ -76,8 +76,9 @@ pub trait Platform {
   /// which is why it differs from [`Platform::sandbox_primitive`] (what we
   /// drive ourselves). Combined with the ISA axis by
   /// [`engine_sandbox_support`]. Like every method here, it reports
-  /// availability — never an enforced session; a running session stays
-  /// reported uncontained until the process split actually confines it.
+  /// availability — never an enforced session; enforcement is a separate
+  /// gated decision (`browser_sandbox::content_confinement` combines this
+  /// answer with the user's toggle).
   fn engine_sandbox_primitive(&self) -> Option<SandboxPrimitive>;
 
   /// The mechanism for spawning a reduced-privilege content process.
@@ -242,10 +243,12 @@ impl Platform for Unsupported {
 /// rather than claiming some.
 ///
 /// This is *availability*, not enforcement: it answers "could Servo's
-/// machinery confine content here if it ran in its own process?". A running
-/// session is uncontained until the process split lands and drives the
-/// profile; reports must never blur that line (hard rule: never claim a
-/// security capability that is not enforced).
+/// machinery confine content here if it ran in its own process?".
+/// Enforcement is a separate gated decision: `browser_sandbox::content_confinement`
+/// ANDs this answer with the `sandbox.os_policy` toggle, and the engine
+/// applies it only where content really runs in its own process; reports
+/// must never blur those lines (hard rule: never claim a security capability
+/// that is not enforced).
 pub fn engine_sandbox_support() -> Option<SandboxPrimitive> {
   platform()
     .engine_sandbox_primitive()

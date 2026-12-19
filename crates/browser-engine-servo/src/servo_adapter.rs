@@ -260,7 +260,13 @@ fn map_load_status(status: LoadStatus) -> LoadState {
 /// blocks when idle, wakes instantly on either input, and never busy-spins.
 /// When `webdriver_port` is `Some`, the WebDriver server (ADR-0006) shares
 /// the waker, and its command channel is drained after every wake.
-pub fn run(to_shell: Sender<Event>, from_shell: Receiver<Command>, webdriver_port: Option<u16>, mode: SpawnMode) {
+pub fn run(
+  to_shell: Sender<Event>,
+  from_shell: Receiver<Command>,
+  webdriver_port: Option<u16>,
+  mode: SpawnMode,
+  confine: bool,
+) {
   install_crypto_provider();
 
   let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<()>();
@@ -277,18 +283,26 @@ pub fn run(to_shell: Sender<Event>, from_shell: Receiver<Command>, webdriver_por
   // machinery — the `multiprocess` cargo feature is already enabled in our
   // dependency, so this is the runtime half of the switch, and web content
   // runs in real child processes Servo spawns and supervises. `InProcess`
-  // keeps Servo single-process. Kernel containment is deliberately not
-  // enabled here: `opts.sandbox` stays false until enforcement lands
-  // (driving Servo's gaol profiles is where `sandbox.os_policy` stops being
-  // a declaration), so split content is crash-isolated but unsandboxed —
-  // reports keep saying exactly that.
+  // keeps Servo single-process.
   opts.multiprocess = matches!(mode, SpawnMode::Split);
+  // Confinement (ADR-0001 decision 3): the caller gates `confine` on the
+  // sandbox.os_policy toggle and the mirrored availability matrix, because
+  // Servo's content process panics at sandbox activation outside its
+  // gaol-backed profile set. The AND keeps the last invariant local: only
+  // content processes can be confined, so single-process mode never claims
+  // it, whatever was asked.
+  opts.sandbox = confine && opts.multiprocess;
   log::info!(
-    "engine topology: content {}",
+    "engine: content {}; kernel confinement {}",
     if opts.multiprocess {
-      "runs in Servo content processes (unsandboxed until enforcement lands)"
+      "in Servo content processes"
     } else {
-      "runs in-process (single-process Servo)"
+      "in-process (single-process Servo)"
+    },
+    if opts.sandbox {
+      "on — Servo drives its sandbox profiles for them"
+    } else {
+      "off — unsandboxed"
     }
   );
   let servo = ServoBuilder::default()

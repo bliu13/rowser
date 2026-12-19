@@ -114,20 +114,24 @@ back; every inbound event passes `browser-sandbox` validation.
   process. Both entry binaries dispatch that pair through
   `browser_engine_servo::maybe_run_content_process` before any startup work;
   the stub build has no content processes and reports a stray pair instead.
-  **Containment is a separate switch and is not wired yet**: `opts.sandbox`
-  stays false, so split content is crash-isolated but unsandboxed — reports
-  must keep saying uncontained (rule 5). Where Servo cannot contain
-  (Windows, Android, iOS, ARM/RISC-V, and every aarch64 target) it spawns
-  content unsandboxed even with `opts.sandbox` on — mirror that honestly,
-  never imply parity. `InProcess` keeps Servo single-process.
-- `sandbox.os_policy` is **declared but unenforced**: the session stays
-  reported uncontained until the process split drives Servo's profiles. What
-  exists now is honest availability reporting: `browser-platform` mirrors
-  Servo's content-process containment matrix over two never-mixed axes (OS
-  modules + ISA modules), combined fail-closed by `engine_sandbox_support()`
-  and surfaced in the headless posture report — gaol-backed seccomp+namespaces
-  on x86-64 Linux, Seatbelt on x86-64 macOS, nothing elsewhere (Windows,
-  BSDs, Redox, RISC-V, and every aarch64 target including Apple Silicon).
+  Containment is wired too, but as a separate gated switch (ADR-0001 item 3):
+  `browser_sandbox::content_confinement` ANDs the `sandbox.os_policy` toggle
+  with the mirrored availability matrix, the shell passes that decision into
+  `spawn()` (the engine crate cannot see the platform layer), and the adapter
+  applies it only where content really runs in its own process. Fail-closed
+  both ways: intent without a primitive would panic Servo's content process
+  at activation outside its profile set; availability without intent would
+  override the user's toggle.
+- `sandbox.os_policy` is **enforced where supported, reported everywhere**:
+  `browser-platform` mirrors Servo's content-process containment matrix over
+  two never-mixed axes (OS modules + ISA modules), combined fail-closed by
+  `engine_sandbox_support()` — gaol-backed seccomp+namespaces on x86-64
+  Linux, Seatbelt on x86-64 macOS, nothing elsewhere (Windows, BSDs, Redox,
+  RISC-V, and every aarch64 target including Apple Silicon). The headless
+  posture report states availability, toggle intent, topology, and engine
+  ability as separate claims; where Servo cannot contain it spawns content
+  unsandboxed even with `opts.sandbox` on — mirror that honestly, never imply
+  parity (rule 5).
 - `os/windows.rs` **exists**: it names the OS truthfully and reports no
   containment on either axis — AppContainer is documented but undriven, and
   Servo has no Windows content-process profile at all. `Unsupported` remains

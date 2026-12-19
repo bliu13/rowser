@@ -457,7 +457,8 @@ fn servo_url_main(url: &str, screenshot_out: Option<&str>, webdriver_port: Optio
 /// the report session is short-lived, but the flag must not be silently
 /// dropped wherever it happens to land.
 fn headless_main(webdriver_port: Option<u16>) -> ExitCode {
-  let mut shell = Shell::with_config(FeatureConfig::with_defaults(), webdriver_port);
+  let config = FeatureConfig::with_defaults();
+  let mut shell = Shell::with_config(config.clone(), webdriver_port);
 
   // Report the security-relevant posture once, at startup: what the OS can
   // contain with and whether the session is confined. Fails closed and says
@@ -466,20 +467,41 @@ fn headless_main(webdriver_port: Option<u16>) -> ExitCode {
     Some(primitive) => log::info!("sandbox primitive available: {primitive:?}"),
     None => log::info!("no sandbox primitive on this OS: session is uncontained"),
   }
-  // Engine-side containment: what Servo's content-process machinery could
-  // confine with on this OS+ISA pair (its support matrix, mirrored). This is
-  // availability, not enforcement — the session stays uncontained until the
-  // process split lands, and the report keeps the two statements apart.
-  match browser_sandbox::engine_sandbox_support() {
-    Some(primitive) => {
-      log::info!("engine content-process containment available here: {primitive:?} (not enforced yet)")
-    }
+  // Engine-side containment, stated without blur: availability (the mirrored
+  // engine matrix for this OS+ISA pair), intent (the sandbox.os_policy
+  // toggle), topology (only split mode gives content a process to confine),
+  // and the engine's real ability to drive any of it. No claim stands in
+  // for another.
+  let split = matches!(
+    browser_engine_servo::spawn_mode_for(&config),
+    browser_engine_servo::SpawnMode::Split
+  );
+  let support = browser_sandbox::engine_sandbox_support();
+  let wanted = browser_sandbox::content_confinement(&config, support);
+  match support {
     None => log::info!("no engine content-process containment on this OS/arch"),
+    Some(primitive) if !split => {
+      log::info!("containment available here ({primitive:?}) but content runs in-process: nothing to confine")
+    }
+    Some(primitive) if !wanted => {
+      log::info!("containment available here ({primitive:?}) but sandbox.os_policy is off: content will be unsandboxed")
+    }
+    Some(primitive) => {
+      // Requested where supported; whether it actually happens depends on
+      // the engine build — only the real one can drive Servo's profiles.
+      #[cfg(feature = "servo")]
+      log::info!(
+        "engine content confinement requested where supported: {primitive:?} (Servo drives its sandbox profiles)"
+      );
+      #[cfg(not(feature = "servo"))]
+      log::info!(
+        "containment available here ({primitive:?}) and requested, but the stub engine cannot drive it: unsandboxed"
+      );
+    }
   }
 
-  // Stub session: open a tab and drain whatever the engine reports. Real
-  // rendering, event loop, and window lifecycle land with the Servo adapter.
-  // A refused URL is a bug (the address is fixed and navigable by design);
+  // The session opens a tab and drains whatever the engine reports. A
+  // refused URL is a bug (the address is fixed and navigable by design);
   // report it and fail rather than emitting a report for a session with no
   // tab — `expect_used` stays denied in shipped code, and a silent zero-tab
   // session would mislead CI.

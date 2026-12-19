@@ -47,9 +47,11 @@ mechanism is mechanical rather than conventional.
  either says no. The distinction the reports must always keep: that function
  answers *availability* — what Servo could contain content with on this
  machine if content ran in its own process. It never answers *enforcement*:
- a running session is uncontained until the process split lands and actually
- drives the profile, and every report (headless startup, logs) states both
- halves separately.
+ enforcement is a separate gated decision (`content_confinement` ANDs the
+ availability answer with the `sandbox.os_policy` toggle, and confinement
+ applies only where content really runs in its own process), so every report
+ (headless startup, logs) states availability, intent, and outcome as
+ separate claims.
 
 ## Why fail closed is the default
 

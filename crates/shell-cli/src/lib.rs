@@ -19,7 +19,7 @@ pub mod repl;
 
 use browser_config::{FeatureConfig, FeatureRow};
 use browser_core::BrowserState;
-use browser_engine_servo::{spawn, spawn_mode_for, SpawnMode};
+use browser_engine_servo::{SpawnMode, spawn, spawn_mode_for};
 use browser_protocol::{Command, DEFAULT_BOUNDS};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 
@@ -49,9 +49,13 @@ impl ConsoleShell {
   pub fn with_config(config: FeatureConfig) -> Self {
     let mut state = BrowserState::default();
     *state.config_mut() = config;
-    // Topology is chosen from config, not hardcoded, so `set` can switch
-    // modes on next launch (the worker already running keeps its mode).
-    let (to_engine, from_engine) = spawn(spawn_mode_for(state.config()), None);
+    // Topology and confinement are both chosen from config, not hardcoded,
+    // so `set` can switch them on next launch (the worker already running
+    // keeps its mode). Confinement also needs this OS+ISA pair to have a
+    // containment primitive; the shell decides because the engine crate
+    // cannot see the platform layer.
+    let confine = browser_sandbox::content_confinement(state.config(), browser_sandbox::engine_sandbox_support());
+    let (to_engine, from_engine) = spawn(spawn_mode_for(state.config()), None, confine);
     Self {
       state,
       to_engine,
@@ -279,8 +283,9 @@ impl ConsoleShell {
 
   /// Apply a user toggle. Returns `false` for an undeclared key.
   ///
-  /// Topology changes (`process.model.split`) take effect on next launch,
-  /// since the worker is already running; the caller should surface that.
+  /// Topology and confinement changes (`process.model.split`,
+  /// `sandbox.os_policy`) take effect on next launch, since the worker is
+  /// already running; the caller should surface that.
   pub fn set_feature(&mut self, key: &str, enabled: bool) -> bool {
     self.state.config_mut().set(key, enabled)
   }

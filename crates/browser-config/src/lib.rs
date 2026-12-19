@@ -84,7 +84,10 @@ pub const FEATURES: &[Feature] = &[
             instead of a thread. Stronger isolation; uses more memory.",
     tier: RiskTier::Security,
     default: true,
-    status: FeatureStatus::Planned,
+    // Enforcement reads this key and drives the engine's topology (Servo's
+    // own content-process machinery); what a given build/platform delivers
+    // on top is reported separately (posture report, platform modules).
+    status: FeatureStatus::Enforced,
   },
   Feature {
     key: "sandbox.os_policy",
@@ -93,7 +96,11 @@ pub const FEATURES: &[Feature] = &[
             Landlock, Seatbelt, AppContainer) to content processes.",
     tier: RiskTier::Security,
     default: true,
-    status: FeatureStatus::Planned,
+    // Enforcement reads this key, gated on the mirrored availability
+    // matrix (`content_confinement`): toggling changes what the engine is
+    // asked to do, and it only confines where a profile exists. Reports
+    // keep availability and enforcement distinct per platform.
+    status: FeatureStatus::Enforced,
   },
   Feature {
     key: "sandbox.strict_validation",
@@ -443,15 +450,10 @@ mod tests {
       .collect();
     assert_eq!(
       planned,
-      vec![
-        keys::SPLIT_PROCESS,
-        keys::OS_POLICY,
-        keys::HTTP3,
-        keys::ZERO_COPY,
-        keys::WEB_PLATFORM,
-      ],
-      "roadmap items 2-4 plus the split; flip a feature's status as its \
-        enforcement lands"
+      vec![keys::HTTP3, keys::ZERO_COPY, keys::WEB_PLATFORM],
+      "the remaining roadmap items; flip a feature's status as its \
+        enforcement lands (split and os_policy flipped with the Servo \
+        integration: code reads both keys now)"
     );
   }
 
@@ -461,13 +463,13 @@ mod tests {
   fn planned_rows_report_status_and_value() {
     let mut config = FeatureConfig::with_defaults();
     let rows = config.rows();
-    let row = rows.iter().find(|r| r.key == keys::SPLIT_PROCESS).expect("row present");
+    let row = rows.iter().find(|r| r.key == keys::ZERO_COPY).expect("row present");
     assert_eq!(row.status, FeatureStatus::Planned);
     assert!(row.enabled);
 
-    config.set(keys::SPLIT_PROCESS, false);
+    config.set(keys::ZERO_COPY, false);
     let rows = config.rows();
-    let row = rows.iter().find(|r| r.key == keys::SPLIT_PROCESS).expect("row present");
+    let row = rows.iter().find(|r| r.key == keys::ZERO_COPY).expect("row present");
     assert_eq!(row.status, FeatureStatus::Planned);
     assert!(!row.enabled);
   }

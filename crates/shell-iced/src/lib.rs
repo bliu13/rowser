@@ -62,9 +62,12 @@ impl Shell {
       // it on so reports and the settings screen cannot understate it.
       state.config_mut().set(AUTOMATION_ENABLED_KEY, true);
     }
-    // Topology is chosen from config, not hardcoded, so the settings UI
-    // can switch modes on next launch.
-    let (to_engine, from_engine) = spawn(spawn_mode_for(state.config()), webdriver_port);
+    // Topology and confinement are both chosen from config, not hardcoded,
+    // so the settings UI can switch them on next launch. Confinement also
+    // needs this OS+ISA pair to have a containment primitive; the shell
+    // decides because the engine crate cannot see the platform layer.
+    let confine = browser_sandbox::content_confinement(state.config(), browser_sandbox::engine_sandbox_support());
+    let (to_engine, from_engine) = spawn(spawn_mode_for(state.config()), webdriver_port, confine);
     Self {
       state,
       to_engine,
@@ -137,8 +140,9 @@ impl Shell {
 
   /// Apply a user toggle. Returns `false` for an undeclared key.
   ///
-  /// Topology changes (`process.model.split`) take effect on next launch,
-  /// since the worker is already running; the caller should surface that.
+  /// Topology and confinement changes (`process.model.split`,
+  /// `sandbox.os_policy`) take effect on next launch, since the worker is
+  /// already running; the caller should surface that.
   pub fn set_feature(&mut self, key: &str, enabled: bool) -> bool {
     self.state.config_mut().set(key, enabled)
   }
