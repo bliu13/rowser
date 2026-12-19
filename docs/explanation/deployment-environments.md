@@ -27,5 +27,5 @@ best-effort, and fails toward "nothing detected" rather than guessing.
   "running inside Flatpak under AppArmor" is different from "bare metal,
   uncontained".
 - Container detection also informs the disposable-session story: a container
-  is already an isolation boundary, so our own split adds defense in depth
-  rather than being the only layer.
+  is already an isolation boundary, so the process split adds defense in
+  depth rather than being the only layer.

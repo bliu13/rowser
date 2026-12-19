@@ -94,3 +94,16 @@ Frame capture is served from the frame store: the shell answers with the
 `FrameHandle` of the frame the engine announced, consumed on answer, and the
 answer travels back on a channel the request carries (ADR-0006) — one shape
 across threads and processes.
+
+## Revision history
+
+- **The process split landed without the seam crossing a process**: the
+  Decision above anticipated split-mode endpoints carrying real IPC. Servo
+  0.9's embedder path has no multiprocess branches — paint and WebRender stay
+  in the browser process — so content-process IPC happens entirely inside
+  Servo, and our crossbeam endpoints never cross a boundary: in split mode
+  the engine side of the seam still runs on a worker thread in this process.
+  The property that mattered held anyway: both topologies hand back the same
+  endpoint pair and callers cannot tell them apart (ADR-0001). Crossbeam's
+  `Send + Sync` remains why it was chosen; the seam simply has no reason to
+  cross a process.
