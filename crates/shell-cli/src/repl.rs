@@ -360,9 +360,9 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
     ReplCommand::Set { key, enabled } => {
       if shell.set_feature(&key, enabled) {
         let mut message = format!("set {key} = {enabled}");
-        if key == browser_config::keys::SPLIT_PROCESS {
-          // The worker is already running with the topology it started
-          // with; say so instead of implying an instant switch.
+        if key == browser_config::keys::SPLIT_PROCESS || key == browser_config::keys::OS_POLICY {
+          // The worker is already running with the topology and confinement
+          // it started with; say so instead of implying an instant switch.
           message.push_str(" (takes effect on next launch)");
         }
         (Outcome::Stay, message)
@@ -586,9 +586,9 @@ mod tests {
     assert!(message.is_empty());
   }
 
-  /// Toggling the process model cannot take effect mid-session; the reply
-  /// must say so rather than imply an instant switch. An undeclared key is
-  /// rejected with the reason.
+  /// Toggling the process model or the OS sandbox policy cannot take effect
+  /// mid-session (both are read at spawn); the reply must say so rather than
+  /// imply an instant switch. An undeclared key is rejected with the reason.
   #[test]
   fn topology_toggles_say_they_need_a_restart() {
     let (mut shell, _commands, _events_tx) = shell_with_tab();
@@ -597,6 +597,14 @@ mod tests {
       enabled: false,
     };
     let (_, message) = execute(&mut shell, command);
+    assert!(message.contains("next launch"), "{message}");
+    let (_, message) = execute(
+      &mut shell,
+      ReplCommand::Set {
+        key: browser_config::keys::OS_POLICY.into(),
+        enabled: false,
+      },
+    );
     assert!(message.contains("next launch"), "{message}");
     let (_, message) = execute(
       &mut shell,
