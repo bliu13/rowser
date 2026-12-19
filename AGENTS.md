@@ -22,7 +22,10 @@ for the index (Diátaxis map + ADR list). Architecture rationale lives in
     fixed-width types. `browser-protocol/tests/wire_format.rs` pins this.
 5. **Never claim a security capability that is not enforced.** Platform
     modules report `None` until truly driven; the system fails closed.
-6. **No git commits or branches** unless the user explicitly asks.
+6. **No git commits or branches** unless the user explicitly asks. When
+    work is committed, it lands on a feature branch (e.g. `feat/...`) and
+    reaches `main` only through a merged pull request — never directly on
+    `main`, even with push bypass.
 7. **The user runs every build and verification command.** Never invoke
     `cargo build/check/test/clippy/fmt/run` or `scripts/*.sh`; hand over
     the exact commands instead and mark work unverified until their run
