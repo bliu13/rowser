@@ -66,6 +66,16 @@ mod tests {
         id: 1,
         state: PlaybackState::Paused,
       },
+      // Every playback state must survive the boundary as itself: the wire
+      // representation must not conflate "none" with "playing" or "paused".
+      Event::MediaPlaybackState {
+        id: 2,
+        state: PlaybackState::None,
+      },
+      Event::MediaPlaybackState {
+        id: 3,
+        state: PlaybackState::Playing,
+      },
     ];
     for ev in events {
       let json = serde_json::to_string(&ev).expect("serialize");

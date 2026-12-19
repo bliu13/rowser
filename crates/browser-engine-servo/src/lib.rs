@@ -94,7 +94,8 @@ pub const EVENT_QUEUE_CAPACITY: usize = 256;
 /// Policy (ADR-0005): high-frequency, stateless events (`ImeUpdate`) are
 /// dropped first — a stale IME commit is worthless once a newer one exists.
 /// State-transition events (`UrlChanged`, `LoadState`, `Crashed`,
-/// `PermissionRequested`, `TitleChanged`) are kept and the oldest is evicted,
+/// `PermissionRequested`, `TitleChanged`, `MediaMetadata`,
+/// `MediaPlaybackState`) are kept and the oldest is evicted,
 /// because losing a load-completion or crash signal is worse than losing a
 /// duplicate title update. `FrameReady` is never dropped silently: a frame
 /// that cannot be queued means the broker is not draining, so it is logged

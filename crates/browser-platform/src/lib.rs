@@ -49,6 +49,9 @@ pub use os::unix::UnixPlatform;
 #[cfg(target_os = "macos")]
 pub use os::darwin::DarwinPlatform;
 
+#[cfg(target_os = "windows")]
+pub use os::windows::WindowsPlatform;
+
 /// Capabilities that vary by operating system.
 ///
 /// Deliberately tiny. Every method must be trivially explainable in a review;

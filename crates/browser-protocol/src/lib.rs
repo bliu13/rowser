@@ -81,7 +81,7 @@ pub enum Event {
   /// `navigator.mediaSession` API, or a media element updating its title.
   /// Empty fields are legitimate — W3C MediaSession allows metadata with
   /// only a title. Like every content-supplied string, each field is
-  /// bounded by [`browser_sandbox`]'s strict validation.
+  /// bounded by `browser_sandbox`'s strict validation.
   ///
   /// Position state deliberately does not ride this family: it updates at
   /// the media clock's rate and would flood the bounded event queue with a

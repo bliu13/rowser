@@ -30,7 +30,7 @@ fn main() -> ExitCode {
 
   println!("{BROWSER_NAME} console shell");
   println!("the same broker as the windowed shell, behind a text prompt.");
-  println!("type `help` for commands; `quit` to leave.");
+  println!("type `help` for commands; `quit` (or `exit`) to leave.");
 
   let mut shell = ConsoleShell::new();
   // The engine-disconnect latch lives in the shell; this only makes sure

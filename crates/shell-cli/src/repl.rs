@@ -24,7 +24,7 @@ pub const USAGE: &str = "commands:
   features                 show the declared feature table
   set <key> <true|false>   toggle a declared feature
   help                     this text
-  quit                     leave the console shell
+  quit | exit              leave the console shell
 
 permissions: location, clipboard, camera, microphone, notifications
 lines starting with `#` are comments; blank lines do nothing";
@@ -356,6 +356,11 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
       }
     }
     ReplCommand::Allow { id, permission } => {
+      // Same precise reporting as `pending`: an unknown tab is a distinct
+      // mistake from "this tab has nothing pending".
+      if !shell.has_tab(id) {
+        return (Outcome::Stay, format!("tab {id}: no such tab"));
+      }
       if shell.decide_permission(id, permission, true) {
         (
           Outcome::Stay,
@@ -369,6 +374,9 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
       }
     }
     ReplCommand::Deny { id, permission } => {
+      if !shell.has_tab(id) {
+        return (Outcome::Stay, format!("tab {id}: no such tab"));
+      }
       if shell.decide_permission(id, permission, false) {
         (
           Outcome::Stay,
@@ -775,6 +783,14 @@ mod tests {
       ReplCommand::Back { id: 9_999 },
       ReplCommand::Forward { id: 9_999 },
       ReplCommand::Close { id: 9_999 },
+      ReplCommand::Allow {
+        id: 9_999,
+        permission: Permission::Camera,
+      },
+      ReplCommand::Deny {
+        id: 9_999,
+        permission: Permission::Camera,
+      },
     ] {
       let (_, message) = execute(&mut shell, command);
       assert!(message.contains("no such tab"), "{message}");

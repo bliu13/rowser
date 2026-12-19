@@ -341,8 +341,9 @@ jobs:
   #
   # Note on what this job proves: it verifies the crates *compile* for each
   # target, not that they behave correctly there. In particular the Windows
-  # rows only exercise the `Unsupported` platform fallback (no AppContainer
-  # implementation exists yet), and the BSD/Redox rows likewise report no
+  # rows exercise a dedicated Windows module that truthfully reports no
+  # containment (AppContainer is not driven, and Servo has no Windows
+  # content-process profile), and the BSD/Redox rows likewise report no
   # sandbox primitive. A green Windows cell means "builds", never "confined".
   cross-targets:
     name: Cross targets (${{ matrix.target }})
