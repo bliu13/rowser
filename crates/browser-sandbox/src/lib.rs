@@ -537,22 +537,17 @@ mod tests {
     );
   }
 
-  /// On Linux the platform layer must report a real primitive; elsewhere
-  /// this test documents the honest fallback.
-  #[cfg(target_os = "linux")]
+  /// Containment reporting must stay coherent on whatever host runs the
+  /// tests: `sandbox_status()` and `can_confine_at_spawn()` are two
+  /// queries into the same platform module, so a reported primitive and
+  /// spawn-time confinement must agree — one without the other would be
+  /// a wiring bug claiming containment the platform does not provide.
+  /// The per-OS facts themselves are pinned in `browser-platform`'s own
+  /// tests, so this needs no `target_os` gating of its own.
   #[test]
-  fn linux_platform_reports_seccomp() {
-    assert!(sandbox_status().is_some());
-    assert!(can_confine_at_spawn());
-  }
-
-  #[cfg(not(target_os = "linux"))]
-  #[test]
-  fn non_linux_platform_reports_honestly() {
-    // Either a primitive is reported, or confinement is explicitly off.
-    // The point is that we never claim confinement we cannot provide.
-    let _ = sandbox_status();
-    let _ = can_confine_at_spawn();
+  fn containment_reporting_is_coherent_everywhere() {
+    let has_primitive = sandbox_status().is_some();
+    assert_eq!(has_primitive, can_confine_at_spawn());
   }
 
   /// The deployment probe must not panic on any OS and must report
