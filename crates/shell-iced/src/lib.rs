@@ -366,6 +366,24 @@ impl Shell {
             tab.title = title;
           }
         }
+        browser_protocol::Event::MediaMetadata {
+          id,
+          title,
+          artist,
+          album,
+        } => {
+          if let Some(tab) = self.state.tab_mut(id) {
+            let media = tab.media.get_or_insert_with(browser_core::MediaState::default);
+            media.title = title;
+            media.artist = artist;
+            media.album = album;
+          }
+        }
+        browser_protocol::Event::MediaPlaybackState { id, state } => {
+          if let Some(tab) = self.state.tab_mut(id) {
+            tab.media.get_or_insert_with(browser_core::MediaState::default).playback = state;
+          }
+        }
         browser_protocol::Event::PermissionRequested { id, permission } => {
           // Validation already ensured the view is known. Content can only
           // *request* (ADR-0006); the user decides. An unbrokered session
@@ -629,6 +647,34 @@ mod tests {
     assert_eq!(tab.url, "https://moved.example");
     assert_eq!(tab.title, "Moved");
     assert!(from_shell.try_recv().is_err());
+  }
+
+  /// Media session events accumulate into the tab's snapshot: metadata and
+  /// playback state arrive as separate events and either can arrive first
+  /// (the UI renders the snapshot; the shell only applies validated
+  /// updates).
+  #[test]
+  fn media_events_accumulate_into_tab_state() {
+    let id = 0;
+    let (mut shell, _from_shell) = shell_with_events(vec![
+      browser_protocol::Event::MediaPlaybackState {
+        id,
+        state: browser_protocol::PlaybackState::Paused,
+      },
+      browser_protocol::Event::MediaMetadata {
+        id,
+        title: "Song".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+      },
+    ]);
+    shell.pump_events();
+    let tab = shell.state.tab(id).expect("tab");
+    let media = tab.media.as_ref().expect("media snapshot");
+    assert_eq!(media.title, "Song");
+    assert_eq!(media.artist, "Artist");
+    assert_eq!(media.album, "Album");
+    assert_eq!(media.playback, browser_protocol::PlaybackState::Paused);
   }
 
   /// Hostile events are dropped without touching state or crashing.

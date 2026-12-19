@@ -3,7 +3,7 @@
 //! the sandbox layer); shells only present and forward.
 
 use browser_config::{FeatureConfig, keys};
-use browser_protocol::{Permission, ViewId};
+use browser_protocol::{Permission, PlaybackState, ViewId};
 use std::collections::HashMap;
 
 /// Machine key of the brokered-permissions toggle, referenced from the
@@ -43,6 +43,37 @@ pub struct Tab {
   pub id: ViewId,
   pub url: String,
   pub title: String,
+  /// Media session state reported by the tab's content, if any: `None`
+  /// until the page sets `navigator.mediaSession` state or a media element
+  /// reports a title. See [`MediaState`].
+  pub media: Option<MediaState>,
+}
+
+/// The media session state a tab's content last reported, accumulated from
+/// the protocol's media events (`Event::MediaMetadata`,
+/// `Event::MediaPlaybackState`). Metadata and playback state arrive as
+/// separate events and either can arrive first, so the fields fill
+/// independently. Shells present this; the broker only applies validated
+/// updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaState {
+  pub title: String,
+  pub artist: String,
+  pub album: String,
+  /// [`PlaybackState::None`] (the W3C "none": the page does not say) until
+  /// content reports otherwise.
+  pub playback: PlaybackState,
+}
+
+impl Default for MediaState {
+  fn default() -> Self {
+    Self {
+      title: String::new(),
+      artist: String::new(),
+      album: String::new(),
+      playback: PlaybackState::None,
+    }
+  }
 }
 
 impl BrowserState {
@@ -69,6 +100,7 @@ impl BrowserState {
         id,
         url,
         title: String::new(),
+        media: None,
       },
     );
     id

@@ -27,7 +27,7 @@
 
 use super::webdriver;
 use super::{EVENT_QUEUE_CAPACITY, SpawnMode, next_frame_seq, push_with_backpressure};
-use browser_protocol::{Command, DEFAULT_VIEW_HEIGHT, DEFAULT_VIEW_WIDTH, Event, LoadState, ViewId};
+use browser_protocol::{Command, DEFAULT_VIEW_HEIGHT, DEFAULT_VIEW_WIDTH, Event, LoadState, PlaybackState, ViewId};
 use crossbeam_channel::{Receiver, Sender, select};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -38,9 +38,9 @@ use dpi::PhysicalSize;
 use euclid::Point2D;
 use servo::{
   Code, DeviceIntPoint, DeviceIntRect, EventLoopWaker, InputEvent as ServoInputEvent, InputEventId, InputEventResult,
-  KeyState, KeyboardEvent, LoadStatus, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
-  MouseMoveEvent, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
-  WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode, opts::Opts,
+  KeyState, KeyboardEvent, LoadStatus, Location, MediaSessionEvent, MediaSessionPlaybackState, Modifiers, MouseButton,
+  MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext,
+  WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode, opts::Opts,
 };
 use url::Url;
 
@@ -172,6 +172,28 @@ impl WebViewDelegate for EngineDelegate {
     }
   }
 
+  fn notify_media_session_event(&self, webview: WebView, event: MediaSessionEvent) {
+    if let Some(id) = self.lookup(&webview) {
+      match event {
+        MediaSessionEvent::SetMetadata(metadata) => self.push(Event::MediaMetadata {
+          id,
+          title: metadata.title,
+          artist: metadata.artist,
+          album: metadata.album,
+        }),
+        MediaSessionEvent::PlaybackStateChange(state) => self.push(Event::MediaPlaybackState {
+          id,
+          state: map_playback_state(state),
+        }),
+        // Position updates ride the media clock and would flood the bounded
+        // queue with a freshest-wins value; the protocol defers them until a
+        // seek UI needs them (see `Event::MediaMetadata`). Dropping here is
+        // the same conservative collapse as `map_load_status`.
+        MediaSessionEvent::SetPositionState(_) => {}
+      }
+    }
+  }
+
   fn notify_crashed(&self, webview: WebView, _reason: String, _backtrace: Option<String>) {
     if let Some(id) = self.lookup(&webview) {
       self.push(Event::Crashed { id });
@@ -249,6 +271,17 @@ fn map_load_status(status: LoadStatus) -> LoadState {
     LoadStatus::Started | LoadStatus::HeadParsed => LoadState::Started,
     LoadStatus::Complete => LoadState::Complete,
     LoadStatus::Stopped => LoadState::Failed,
+  }
+}
+
+/// Map Servo's playback state onto the protocol's [`PlaybackState`]. Servo's
+/// `None_` is the W3C "none" (the page does not say whether it is playing)
+/// and collapses onto [`PlaybackState::None`].
+fn map_playback_state(state: MediaSessionPlaybackState) -> PlaybackState {
+  match state {
+    MediaSessionPlaybackState::None_ => PlaybackState::None,
+    MediaSessionPlaybackState::Playing => PlaybackState::Playing,
+    MediaSessionPlaybackState::Paused => PlaybackState::Paused,
   }
 }
 

@@ -200,6 +200,24 @@ impl ConsoleShell {
             tab.title = title;
           }
         }
+        browser_protocol::Event::MediaMetadata {
+          id,
+          title,
+          artist,
+          album,
+        } => {
+          if let Some(tab) = self.state.tab_mut(id) {
+            let media = tab.media.get_or_insert_with(browser_core::MediaState::default);
+            media.title = title;
+            media.artist = artist;
+            media.album = album;
+          }
+        }
+        browser_protocol::Event::MediaPlaybackState { id, state } => {
+          if let Some(tab) = self.state.tab_mut(id) {
+            tab.media.get_or_insert_with(browser_core::MediaState::default).playback = state;
+          }
+        }
         browser_protocol::Event::PermissionRequested { id, permission } => {
           // Validation already ensured the view is known. Content can only
           // *request*; with brokering on (the default) the user decides via

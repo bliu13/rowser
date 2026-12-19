@@ -254,7 +254,30 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
       }
       true
     }
-    Event::LoadState { id, .. } | Event::Crashed { id } | Event::PermissionRequested { id, .. } => {
+    Event::MediaMetadata {
+      id,
+      title,
+      artist,
+      album,
+    } => {
+      if !known_views(*id) {
+        log::warn!("dropped MediaMetadata for unknown view {id}");
+        return false;
+      }
+      // Every field is content-supplied text and gets the same ceiling as
+      // URLs and IME commits; one oversized field sinks the whole event.
+      for field in [title, artist, album] {
+        if (field.len() as u64) > limits.max_string {
+          log::warn!("dropped oversized MediaMetadata for view {id}");
+          return false;
+        }
+      }
+      true
+    }
+    Event::LoadState { id, .. }
+    | Event::Crashed { id }
+    | Event::PermissionRequested { id, .. }
+    | Event::MediaPlaybackState { id, .. } => {
       // These carry no bounded payload, but every inbound event must still
       // name a view this broker issued, so a hostile content process cannot
       // forge events for ids it never received.
@@ -272,7 +295,7 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
 mod tests {
   use super::*;
   use browser_config::FeatureConfig;
-  use browser_protocol::{Bounds, FrameHandle, LoadState, Permission, Request};
+  use browser_protocol::{Bounds, FrameHandle, LoadState, Permission, PlaybackState, Request};
 
   #[test]
   fn rejects_events_for_unknown_views() {
@@ -411,6 +434,36 @@ mod tests {
   }
 
   #[test]
+  fn media_metadata_is_bounded_and_view_scoped() {
+    let ev = |title: String, artist: String, album: String| Event::MediaMetadata {
+      id: 1,
+      title,
+      artist,
+      album,
+    };
+    assert!(validate_event(
+      &ev("Song".into(), "Artist".into(), "Album".into()),
+      |_| true
+    ));
+    // An oversized field in any position sinks the event.
+    let oversized = "x".repeat((LIMITS.max_string + 1) as usize);
+    assert!(!validate_event(
+      &ev(oversized.clone(), String::new(), String::new()),
+      |_| true
+    ));
+    assert!(!validate_event(
+      &ev(String::new(), oversized.clone(), String::new()),
+      |_| true
+    ));
+    assert!(!validate_event(&ev(String::new(), String::new(), oversized), |_| true));
+    // Unknown view is rejected regardless of an otherwise valid payload.
+    assert!(!validate_event(
+      &ev("Song".into(), String::new(), String::new()),
+      |_| false
+    ));
+  }
+
+  #[test]
   fn oversized_shared_memory_is_rejected_but_in_range_accepted() {
     let ev = |size: u64| Event::FrameReady {
       id: 1,
@@ -433,6 +486,10 @@ mod tests {
       Event::TitleChanged {
         id: 5,
         title: "t".into(),
+      },
+      Event::MediaPlaybackState {
+        id: 5,
+        state: PlaybackState::Playing,
       },
     ];
     for ev in &evs {

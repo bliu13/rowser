@@ -128,6 +128,19 @@ decoding needs decoder plugins installed. Hardware-decode preference is
 whatever Servo's pipeline selection makes from the plugins present —
 rowser claims nothing beyond that. See [Known gaps](#known-gaps).
 
+Media session *reporting* is separate from playback and not opt-in: when a
+page sets `navigator.mediaSession` state (or a media element reports a
+title), Servo's delegate callback becomes the protocol's
+`Event::MediaMetadata` / `Event::MediaPlaybackState`, validated like any
+other content-supplied text, accumulated per tab (`browser_core::MediaState`),
+and rendered by the console shell's `tabs` listing. Position state is
+deliberately not on the wire yet — it updates at the media clock's rate and
+would flood the bounded event queue with a freshest-wins value; a seek-UI
+milestone decides how to coalesce it. The iced shell stores the snapshot
+but does not render it yet. In servo builds these events flow with or
+without the `media` feature: they describe what the page says about its
+media session, not whether audio actually plays.
+
 ## Level 3 — Components (browser-platform)
 
 Two orthogonal axes, never mixed into one cfg predicate:
@@ -183,4 +196,7 @@ media playback opt-in only — the `media` cargo feature switches Servo
 from its dummy backend (silent no-op; the default) to its GStreamer
 stack, unverified on hardware (specified in
 [Media delegation](#media-delegation) above as Servo's GStreamer stack,
-hardware-decode preferred, software fallback mandatory).
+hardware-decode preferred, software fallback mandatory); media session
+reporting (metadata + playback state) is wired through the protocol but
+unverified — position state is deferred until a seek UI needs it, and the
+iced shell stores the per-tab snapshot without rendering it yet.

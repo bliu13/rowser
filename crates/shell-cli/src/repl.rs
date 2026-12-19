@@ -221,6 +221,42 @@ fn permission_name(permission: browser_protocol::Permission) -> &'static str {
   }
 }
 
+/// Render a tab's reported media session for the `tabs` listing: what is
+/// playing, by whom, from which album, and whether. Empty fields are
+/// omitted (W3C MediaSession allows metadata with only a title), and the
+/// state tag appears only once content has stated one; when nothing is
+/// reportable the summary is empty and the listing line stays as it was.
+/// Position state never rides this surface — the protocol defers it (see
+/// `Event::MediaMetadata`).
+fn media_summary(media: &browser_core::MediaState) -> String {
+  let mut parts: Vec<String> = Vec::new();
+  if !media.title.is_empty() {
+    let mut named = media.title.clone();
+    if !media.artist.is_empty() {
+      named.push_str(" - ");
+      named.push_str(&media.artist);
+    }
+    if !media.album.is_empty() {
+      named.push_str(" (");
+      named.push_str(&media.album);
+      named.push(')');
+    }
+    parts.push(named);
+  }
+  let state_tag = match media.playback {
+    browser_protocol::PlaybackState::Playing => "[playing]",
+    browser_protocol::PlaybackState::Paused => "[paused]",
+    browser_protocol::PlaybackState::None => "",
+  };
+  if !state_tag.is_empty() {
+    parts.push(state_tag.to_string());
+  }
+  if parts.is_empty() {
+    return String::new();
+  }
+  format!("media: {}", parts.join(" "))
+}
+
 /// A strict boolean: only `true`/`false`, no synonyms. A feature toggle is
 /// security-relevant; "1"/"yes"/"on" would invite guessing about what was
 /// actually recorded.
@@ -284,12 +320,23 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
       }
       let mut lines: Vec<String> = Vec::new();
       for (id, url) in &tabs {
-        let title = shell.tab(*id).map_or("", |tab| tab.title.as_str());
-        if title.is_empty() {
-          lines.push(format!("  {id}  {url}"));
+        let tab = shell.tab(*id);
+        let title = tab.map_or("", |tab| tab.title.as_str());
+        let mut line = if title.is_empty() {
+          format!("  {id}  {url}")
         } else {
-          lines.push(format!("  {id}  {url}  ({title})"));
+          format!("  {id}  {url}  ({title})")
+        };
+        // Appended only when the content reported something worth naming
+        // (see `media_summary`); tabs without media keep their old line.
+        if let Some(media) = tab.and_then(|tab| tab.media.as_ref()) {
+          let summary = media_summary(media);
+          if !summary.is_empty() {
+            line.push_str("  ");
+            line.push_str(&summary);
+          }
         }
+        lines.push(line);
       }
       (Outcome::Stay, lines.join("\n"))
     }
@@ -682,6 +729,42 @@ mod tests {
     assert_eq!(message, "closed tab 0");
     let (_, message) = execute(&mut shell, ReplCommand::Tabs);
     assert_eq!(message, "no open tabs");
+  }
+
+  #[test]
+  fn tabs_listing_includes_reported_media_state() {
+    let (mut shell, _commands, events_tx) = shell_with_tab();
+    // Playback state sent first on purpose: metadata and playback state are
+    // separate events and either can arrive first; both orders must
+    // accumulate into one snapshot.
+    events_tx
+      .send(browser_protocol::Event::MediaPlaybackState {
+        id: 0,
+        state: browser_protocol::PlaybackState::Playing,
+      })
+      .expect("inject event");
+    events_tx
+      .send(browser_protocol::Event::MediaMetadata {
+        id: 0,
+        title: "Song".into(),
+        artist: "Artist".into(),
+        album: String::new(),
+      })
+      .expect("inject event");
+    shell.pump_events();
+    let (_, message) = execute(&mut shell, ReplCommand::Tabs);
+    assert!(message.contains("media: Song - Artist [playing]"), "{message}");
+
+    // A fresh tab whose content reported nothing keeps the plain line.
+    let _ = execute(&mut shell, ReplCommand::Close { id: 0 });
+    let _ = execute(
+      &mut shell,
+      ReplCommand::Open {
+        url: "https://second.example".into(),
+      },
+    );
+    let (_, message) = execute(&mut shell, ReplCommand::Tabs);
+    assert!(!message.contains("media:"), "{message}");
   }
 
   #[test]

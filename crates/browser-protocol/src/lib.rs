@@ -77,6 +77,29 @@ pub enum Event {
     id: ViewId,
     text: String,
   },
+  /// Media session metadata reported by a view's content: the
+  /// `navigator.mediaSession` API, or a media element updating its title.
+  /// Empty fields are legitimate — W3C MediaSession allows metadata with
+  /// only a title. Like every content-supplied string, each field is
+  /// bounded by [`browser_sandbox`]'s strict validation.
+  ///
+  /// Position state deliberately does not ride this family: it updates at
+  /// the media clock's rate and would flood the bounded event queue with a
+  /// freshest-wins value. A seek-UI milestone decides how to coalesce it;
+  /// until then the engine drops it (see `servo_adapter.rs`).
+  MediaMetadata {
+    id: ViewId,
+    title: String,
+    artist: String,
+    album: String,
+  },
+  /// Playback state of a view's active media session, as reported by
+  /// content. [`PlaybackState::None`] is the W3C "none": the page does not
+  /// say whether it is playing — it is not "no media".
+  MediaPlaybackState {
+    id: ViewId,
+    state: PlaybackState,
+  },
   /// A render frame is ready. `handle` is an opaque shared-GPU-handle
   /// descriptor (or shared-memory fallback), never raw pixels in-band.
   FrameReady {
@@ -95,6 +118,18 @@ pub enum LoadState {
   Progress(f32),
   Complete,
   Failed,
+}
+
+/// The playback state of a media session, from the W3C MediaSession
+/// `playbackState` enumeration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaybackState {
+  /// The browsing context does not specify whether it is playing or paused.
+  None,
+  /// The browsing context is currently playing media and it can be paused.
+  Playing,
+  /// The browsing context has paused media and it can be resumed.
+  Paused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

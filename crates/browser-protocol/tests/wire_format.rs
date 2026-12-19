@@ -7,7 +7,7 @@
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-  use browser_protocol::{Command, Event, FrameHandle, InputEvent, LoadState, Permission, ViewId};
+  use browser_protocol::{Command, Event, FrameHandle, InputEvent, LoadState, Permission, PlaybackState, ViewId};
 
   /// Sizes crossing the boundary must be fixed-width, not pointer-width.
   ///
@@ -55,6 +55,16 @@ mod tests {
       Event::LoadState {
         id: 1,
         state: LoadState::Failed,
+      },
+      Event::MediaMetadata {
+        id: ViewId::MAX,
+        title: "Song".into(),
+        artist: String::new(),
+        album: "Album".into(),
+      },
+      Event::MediaPlaybackState {
+        id: 1,
+        state: PlaybackState::Paused,
       },
     ];
     for ev in events {
