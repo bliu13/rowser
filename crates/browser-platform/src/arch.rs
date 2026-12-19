@@ -8,8 +8,11 @@
 //! Conventions:
 //!
 //! - One file per ISA: `arch/x86_64.rs`, `arch/aarch64.rs`, `arch/riscv64.rs`.
-//!   Selection is a flat `#[cfg(target_arch = ...)]` table, same pattern as
-//!   [`crate::os`].
+//!   Unlike `os/` (whose modules are gated by `target_os`), every ISA module
+//!   compiles on every host — each one's pin test runs wherever tests run —
+//!   and selection is a flat `cfg!(target_arch = ...)` chain in
+//!   [`engine_sandbox_supported`]: the unselected branches fold away at
+//!   compile time, so no constant is dead code on any target.
 //! - Contents are facts, not policy: cache-line size, atomic operation
 //!   widths, hardware feature detection (e.g. ARMv8 vs v9, RISC-V RVA22 vs
 //!   RVA23). Anything security- or behavior-related belongs in `os/` or in
@@ -59,24 +62,21 @@ mod x86_64;
 /// This is a fact selection, not policy: the per-ISA modules state what the
 /// engine covers, and the combination with the OS axis happens in plain code
 /// at the crate root. The two axes never mix into one cfg predicate here or
-/// anywhere else — each `cfg(target_arch)` lives in this module only.
+/// anywhere else — each `target_arch` selection lives in this module only.
 pub(crate) fn engine_sandbox_supported() -> bool {
-  #[cfg(target_arch = "x86_64")]
-  {
+  // `cfg!` branches, not `#[cfg]`: every ISA module compiles on every host,
+  // so each module's pin test runs wherever the workspace is tested, and no
+  // constant is ever dead code — the unselected branches fold away at compile
+  // time. Selection stays single-axis: only `target_arch`, only here.
+  if cfg!(target_arch = "x86_64") {
     x86_64::ENGINE_SANDBOX_SUPPORTED
-  }
-  #[cfg(target_arch = "aarch64")]
-  {
+  } else if cfg!(target_arch = "aarch64") {
     aarch64::ENGINE_SANDBOX_SUPPORTED
-  }
-  #[cfg(target_arch = "riscv64")]
-  {
+  } else if cfg!(target_arch = "riscv64") {
     riscv64::ENGINE_SANDBOX_SUPPORTED
-  }
-  // Every other ISA (32-bit ARM and friends): Servo's content-process
-  // machinery has no profile there, so containment fails closed.
-  #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-  {
+  } else {
+    // Every other ISA (32-bit ARM and friends): Servo's content-process
+    // machinery has no profile there, so containment fails closed.
     false
   }
 }
