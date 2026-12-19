@@ -59,6 +59,19 @@ allow = [
   "Zlib",
 ]
 
+# target-lexicon is licensed "Apache-2.0 WITH LLVM-exception", which the
+# plain "Apache-2.0" allow entry above does not match (exceptions produce a
+# distinct expression). It reaches us only through the opt-in media feature:
+# media -> servo/media-gstreamer -> glib/gstreamer -sys crates ->
+# system-deps -> cfg-expr -> target-lexicon, and it was already in the lock
+# before the 2026-12 dependency refresh. The combination is permissive (the
+# same one rustc itself uses) and upstream of crates we control. Revisit if
+# the glib stack drops cfg-expr/target-lexicon, or if cargo-deny stops
+# reaching the crate (unused exceptions only warn, so this stays safe).
+[[licenses.exceptions]]
+crate = "target-lexicon"
+allow = ["Apache-2.0 WITH LLVM-exception"]
+
 [bans]
 # One version of each crate in the tree; multiple versions usually mean a
 # dependency pulled in something we could have shared.
