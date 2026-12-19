@@ -4,11 +4,11 @@
 
 ## Context
 
-The workspace ships a browser binary (`rowser`), not a reusable library. Eight crates exist (`browser-protocol`, `browser-config`, `browser-platform`, `browser-core`, `browser-sandbox`, `browser-engine-servo`, `shell-iced`, `browser-entry`), all versioned together via `version.workspace = true` in `[workspace.package]`. Edition 2024; the development toolchain is pinned in `rust-toolchain.toml`.
+The workspace ships a browser binary (`rowser`), not a reusable library. Ten crates exist (`browser-protocol`, `browser-config`, `browser-platform`, `browser-core`, `browser-sandbox`, `browser-frames`, `browser-engine-servo`, `shell-iced`, `shell-cli`, `browser-entry`), all versioned together via `version.workspace = true` in `[workspace.package]`. Edition 2024; the development toolchain is pinned in `rust-toolchain.toml`.
 
 The questions were:
 
-1. **Should we publish to crates.io?** The user's criterion: _"publishing the crates only make sense if the code is genuinely reusable and portable for other people to use."_ It is not — `browser-engine-servo` is a stub, the sandbox layer reports `Unsupported` on Windows/macOS/BSDs, and the crates are tightly coupled through shared IPC/protocol types. All eight crates already carry `publish = false`.
+1. **Should we publish to crates.io?** The user's criterion: _"publishing the crates only make sense if the code is genuinely reusable and portable for other people to use."_ It is not — `browser-engine-servo` is a stub, the sandbox layer reports `Unsupported` on Windows/macOS/BSDs, and the crates are tightly coupled through shared IPC/protocol types. All ten crates carry `publish = false`.
 
 2. **What triggers a release?** Options considered: (a) bump `Cargo.toml` version on `main`, (b) push a tag `v*`. The risk with (a) is that a version bump without a successful release leaves `main` claiming a version with no artifact. The risk with (b) is duplicate builds if a tag is re-pushed.
 
@@ -22,7 +22,7 @@ The questions were:
 
 ### Artifacts: GitHub Releases, not crates.io
 
-**All eight crates remain `publish = false`.** Release artifacts are built for GitHub Releases. The workspace ships a browser, not a library; the crates are internal and tightly coupled. A published crate would name an API that cannot be used outside this repository without copying the entire workspace.
+**All ten crates remain `publish = false`.** Release artifacts are built for GitHub Releases. The workspace ships a browser, not a library; the crates are internal and tightly coupled. A published crate would name an API that cannot be used outside this repository without copying the entire workspace.
 
 ### Trigger: tag-push `v*`, not Cargo.toml diff on main
 
@@ -86,7 +86,7 @@ commit.
 
 ## Reconsideration triggers
 
-- A crate becomes genuinely reusable (e.g. `browser-protocol` stabilizes and gains external users). Then revisit publishing that one crate to crates.io (not all eight).
+- A crate becomes genuinely reusable (e.g. `browser-protocol` stabilizes and gains external users). Then revisit publishing that one crate to crates.io (not all of them).
 - LTS becomes a user requirement post-1.0. Then write an LTS ADR.
 - GitHub's artifact storage becomes a hard blocker (e.g. the binary is >500 MB). Then move artifacts to an external store (S3, etc.).
 - The `dev` channel (Firefox-style) becomes necessary. Then implement it with explicit retention policies.
@@ -97,3 +97,6 @@ commit.
 
 - **1.85 → 1.88**: iced 0.14 (the UI toolkit the shell is built on)
   requires Rust 1.88. From this point on the floor is dependency-driven.
+- **Crate count 8 → 10**: `browser-frames` landed with frame export and
+  `shell-cli` with the portability proof; the counts above follow. The
+  decision is unchanged — every crate still ships `publish = false`.
