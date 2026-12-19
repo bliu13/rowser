@@ -17,6 +17,9 @@ path = "src/main.rs"
 # Servo adapter and enables `--servo-url`. Off by default so day-to-day
 # builds and the cross-target matrix never pay for the Servo build.
 servo = ["browser-engine-servo/servo"]
+# Pass-through for opt-in media playback; implies `servo`. The build host
+# needs GStreamer >= 1.18 dev files — see browser-engine-servo's manifest.
+media = ["browser-engine-servo/media"]
 
 [dependencies]
 browser-protocol = { workspace = true }

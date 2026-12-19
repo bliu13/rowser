@@ -142,8 +142,12 @@ back; every inbound event passes `browser-sandbox` validation.
   x86_64) and attaches them to a GitHub Release. Portability targets beyond
   those stay compile-only in `ci.yml` — no runners exist to ship them.
 - **Logging is in place** (`log` facade + `env_logger`, `ROWSER_LOG`-gated);
-  media playback is **not implemented** — it is specified in
-  [`docs/explanation/architecture.md`](docs/explanation/architecture.md)
+  media playback is **opt-in and unverified**: Servo's crates.io release
+  compiles a dummy media backend unless asked otherwise, so the `media`
+  cargo feature on `browser-engine-servo` (implying `servo`, passed
+  through by `browser-entry`) switches it to Servo's GStreamer stack —
+  the build host then needs GStreamer >= 1.18 dev files. It is specified
+  in [`docs/explanation/architecture.md`](docs/explanation/architecture.md)
   as Servo's GStreamer stack with hardware-decode preference, delegated to
   the engine adapter.
 - OpenBSD has **source support but is never build-verified**: rustup does
@@ -202,6 +206,9 @@ cargo build -p browser-engine-servo --features servo   # ~2100 crates; slow
 cargo run -p browser-entry --features servo -- --servo-url https://example.com
 # add --screenshot-out /tmp/shot.ppm to write the last frame as a PPM
 # add --webdriver-port <PORT> to host Servo's WebDriver server for external drivers
+# use --features media instead of servo for Servo's GStreamer backend (it
+# implies servo; needs system GStreamer >= 1.18 dev files — playback is
+# otherwise a silent no-op via Servo's dummy backend)
 ```
 
 Servo comes from crates.io; there is no local Servo tree to build. Build

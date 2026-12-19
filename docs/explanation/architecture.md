@@ -117,8 +117,16 @@ the engine's backend selects the element. Codec libraries and GPU drivers
 are untrusted C surfaces fed content-derived bitstreams, so decode is
 designed to run inside the content process — contained by the same process
 isolation and, where the platform supports it, the kernel sandbox — and
-never trusted by the broker (playback itself is unimplemented; see
-[Known gaps](#known-gaps) and [`threat-model.md`](threat-model.md)).
+never trusted by the broker (see [`threat-model.md`](threat-model.md)).
+
+Status: playback is opt-in and unverified. Servo's crates.io release does
+not enable its GStreamer feature anywhere on its own, so a plain build
+compiles Servo's dummy media backend — playback silently does nothing.
+The `media` cargo feature on `browser-engine-servo` switches the backend;
+the build host then needs GStreamer >= 1.18 development files, and runtime
+decoding needs decoder plugins installed. Hardware-decode preference is
+whatever Servo's pipeline selection makes from the plugins present —
+rowser claims nothing beyond that. See [Known gaps](#known-gaps).
 
 ## Level 3 — Components (browser-platform)
 
@@ -171,6 +179,8 @@ untested (no stable rustup std); automation declared and gated; frame
 capture served over the request's reply channel, with Servo's WebDriver
 server available behind `--webdriver-port` (ADR-0006); no CDP-style DOM or
 network surface yet;
-media playback unimplemented (specified in
+media playback opt-in only — the `media` cargo feature switches Servo
+from its dummy backend (silent no-op; the default) to its GStreamer
+stack, unverified on hardware (specified in
 [Media delegation](#media-delegation) above as Servo's GStreamer stack,
 hardware-decode preferred, software fallback mandatory).

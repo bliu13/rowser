@@ -44,6 +44,21 @@ servo = [
   "servo/aws-lc-rs",
   "servo/js_jit",
 ]
+#
+# `media` is opt-in and deliberately separate from `servo`. Servo 0.9's
+# crates.io release enables its `media-gstreamer` feature in no feature
+# list of its own (verified from the registry source), so without it
+# Servo compiles its dummy media backend and playback silently does
+# nothing. Enabling the backend pulls Servo's GStreamer stack plus the
+# `gstreamer` bindings (v1_18): the build host needs GStreamer >= 1.18
+# development files and pkg-config, and runtime decoding needs decoder
+# plugins installed. That is exactly why this stays out of `servo` — the
+# stub build, the cross-target matrix, and dev machines without system
+# GStreamer must never pay for it or fail on it. Decode stays inside
+# Servo's own machinery (under Split: inside the content process), and
+# hardware-vs-software element selection is Servo's, driven by the
+# plugins present — rowser never reimplements or overrides it.
+media = ["servo", "servo/media-gstreamer"]
 
 [dependencies]
 browser-protocol = { workspace = true }
