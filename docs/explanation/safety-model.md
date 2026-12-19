@@ -28,14 +28,20 @@ mechanism is mechanical rather than conventional.
  code path:
 
  - **OS axis** (`browser-platform`'s `os/` modules): Servo's gaol-backed
-   kernel sandbox covers Linux, its Seatbelt profile covers macOS; there is
-   no profile at all elsewhere — Servo hard-exits on Windows, Android, iOS,
-   the BSDs, and Redox. `os/windows.rs` exists to report that truthfully:
-   AppContainer is documented as the Windows mechanism, nothing is driven, so
-   both containment answers are `None` rather than a claimed capability.
- - **ISA axis** (`browser-platform`'s `arch/` modules): x86-64 and aarch64
-   are within the engine's matrix; RISC-V and every other uncovered ISA is
-   not, no matter which OS pairs with it.
+   kernel sandbox covers x86-64 Linux and its Seatbelt profile covers x86-64
+   macOS. Elsewhere there is nothing to mirror: Windows, Android, iOS, arm,
+   and RISC-V get content processes spawned *unsandboxed* (panicking only if
+   sandbox activation is explicitly requested; iOS refuses multiprocess
+   outright), and gaol ships no enforcing backend for the BSDs — its FreeBSD
+   stub transfers no capabilities — or for Redox. `os/windows.rs` exists to
+   report that truthfully: AppContainer is documented as the Windows
+   mechanism, nothing is driven, so both containment answers are `None`
+   rather than a claimed capability.
+ - **ISA axis** (`browser-platform`'s `arch/` modules): only x86-64 is
+   within the engine's matrix. Servo skips every gaol-backed path on
+   aarch64 — Apple Silicon Macs and ARM Linux alike would run content
+   unsandboxed — and RISC-V and 32-bit arm are outside as well, no matter
+   which OS pairs with them.
 
  `engine_sandbox_support()` combines the axes and fails closed wherever
  either says no. The distinction the reports must always keep: that function

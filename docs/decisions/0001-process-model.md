@@ -31,9 +31,10 @@ which settles how the real split gets built:
   one-shot handshake, and process re-exec). The topology is a _runtime_
   preference: `Opts::default()` sets `multiprocess: false`, and with it
   false Servo skips its content-process path entirely.
-- Containment is already implemented where supported: Linux and macOS
-  profiles built on `gaol`; unsupported platforms (Windows, Android, iOS,
-  every ARM/RISC-V target) hard-exit rather than run unsandboxed content.
+- Containment is already implemented where supported: x86-64 Linux and
+  x86-64 macOS profiles built on `gaol`; everywhere else (Windows, Android,
+  iOS, every ARM/RISC-V target, and every aarch64 target) Servo spawns
+  content unsandboxed — see the revision history below.
 - Multiprocess mode is selected inside Servo's own process management, not
   through the embedder boundary our adapter occupies.
 
@@ -88,3 +89,14 @@ store's crossing strategy.
   messages (its `UnprivilegedContent` family is richer than our `Command`),
   the seam grows a transport-specific layer rather than replacing the
   contract.
+
+## Revision history
+
+- **Containment matrix corrected**: the Context above originally claimed
+  unsupported platforms "hard-exit rather than run unsandboxed content".
+  Servo 0.9's source shows otherwise: `spawn_multiprocess` spawns content
+  *unsandboxed* on every platform outside its gaol-backed set (Windows,
+  Android, every ARM/RISC-V target, and aarch64 on all OSes — iOS aside,
+  which refuses multiprocess outright), and the content process only panics
+  if `Opts.sandbox` is explicitly enabled. The decision is unchanged; the
+  matrix mirrored in `browser-platform` now reflects the source.

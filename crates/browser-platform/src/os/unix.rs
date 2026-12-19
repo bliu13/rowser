@@ -5,7 +5,7 @@
 //!
 //! - **Linux** — seccomp-bpf, namespaces, Landlock (driven: reported via
 //!   `SeccompNamespaces`; the engine axis mirrors Servo's gaol-backed kernel
-//!   sandbox, which covers x86-64/aarch64 Linux).
+//!   sandbox on x86-64 Linux — aarch64 Linux is excluded by the ISA axis).
 //! - **FreeBSD** — Capsicum (`cap_enter(2)` / `cap_rights_limit(3)`) places a
 //!   process into capability mode, restricting it to explicitly granted
 //!   descriptors; jails add a second, external layer. Not yet driven.
@@ -48,8 +48,8 @@ impl UnixPlatform {
       // Landlock is additive and detected separately at runtime.
       sandbox: Some(SandboxPrimitive::SeccompNamespaces),
       // Servo's content-process machinery drives the same stack via its
-      // gaol profiles on x86-64/aarch64 Linux (the ISA axis is checked
-      // separately; RISC-V Linux gets no containment from either side).
+      // gaol profiles on x86-64 Linux; the ISA axis answers "no" for
+      // aarch64 and RISC-V Linux, so neither gets engine containment.
       engine_sandbox: Some(SandboxPrimitive::SeccompNamespaces),
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
@@ -99,7 +99,9 @@ impl UnixPlatform {
       // TODO: drive Capsicum (cap_enter + cap_rights_limit) or a jail.
       // Not yet enforced, so we report no sandbox rather than overstate.
       sandbox: None,
-      // Servo's content-process matrix does not cover FreeBSD.
+      // gaol's FreeBSD backend cannot enforce Servo's profile (no rights
+      // transfer at spawn; Servo's file-access operations are all
+      // unsupported there), so there is no containment to mirror.
       engine_sandbox: None,
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
@@ -114,7 +116,8 @@ impl UnixPlatform {
       // TODO: no pledge(2) on NetBSD (OpenBSD-originated). rlimits and
       // systrace are the available tools; not yet driven.
       sandbox: None,
-      // Servo's content-process matrix does not cover NetBSD.
+      // gaol ships no backend for this OS, so Servo's machinery has
+      // nothing to drive here — no containment to mirror.
       engine_sandbox: None,
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
@@ -132,7 +135,8 @@ impl UnixPlatform {
       // This constructor is untested on a real OpenBSD target: rustup
       // does not distribute the std on stable.
       sandbox: None,
-      // Servo's content-process matrix does not cover OpenBSD.
+      // gaol ships no backend for this OS, so Servo's machinery has
+      // nothing to drive here — no containment to mirror.
       engine_sandbox: None,
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
@@ -147,9 +151,9 @@ impl UnixPlatform {
       // Redox containment is capability-based at the kernel level; the
       // driving code is not written yet.
       sandbox: None,
-      // Servo's content-process matrix does not cover Redox; its kernel
-      // capability model differs from Unix entirely and would need its own
-      // design pass before any containment work.
+      // gaol ships no backend for Redox either, and its kernel capability
+      // model differs from Unix entirely — any containment here would need
+      // its own design pass before any work.
       engine_sandbox: None,
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: false,

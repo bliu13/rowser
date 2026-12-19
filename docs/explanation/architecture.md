@@ -132,9 +132,10 @@ Audit rule: "what happens on OS X" = one selector line + one file.
 
 The two axes meet in exactly one place — `engine_sandbox_support()`, plain
 code over the OS module's engine answer and the ISA module's support fact —
-mirroring Servo's content-process containment matrix (gaol on Linux,
-Seatbelt on macOS, nothing elsewhere) without ever mixing axes into one cfg
-predicate. Availability only: enforcement lands with the process split.
+mirroring Servo's content-process containment matrix (gaol on x86-64 Linux,
+Seatbelt on x86-64 macOS, nothing elsewhere — every aarch64 target included)
+without ever mixing axes into one cfg predicate. Availability only:
+enforcement lands with the process split.
 
 ## Why
 
@@ -152,7 +153,7 @@ predicate. Availability only: enforcement lands with the process split.
 
 `sandbox.os_policy` unenforced; split mode is a thread; Windows reports no
 containment on either axis (`os/windows.rs` names the OS truthfully but
-drives nothing — Servo hard-exits there); OpenBSD source-compatible but
+drives nothing — Servo has no Windows profile at all); OpenBSD source-compatible but
 untested (no stable rustup std); automation declared and gated; frame
 capture served over the request's reply channel, with Servo's WebDriver
 server available behind `--webdriver-port` (ADR-0006); no CDP-style DOM or

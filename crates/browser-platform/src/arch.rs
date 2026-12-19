@@ -94,10 +94,12 @@ mod tests {
     assert!(engine_sandbox_supported());
   }
 
+  /// Apple Silicon and ARM Linux are shipped CI target rows but outside
+  /// Servo's containment matrix: the build runs, the report claims nothing.
   #[cfg(target_arch = "aarch64")]
   #[test]
-  fn aarch64_supports_engine_containment() {
-    assert!(engine_sandbox_supported());
+  fn aarch64_reports_no_engine_containment() {
+    assert!(!engine_sandbox_supported());
   }
 
   /// RISC-V is a shipped CI target row but outside Servo's containment

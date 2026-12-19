@@ -24,10 +24,11 @@ impl Platform for DarwinPlatform {
 
   fn engine_sandbox_primitive(&self) -> Option<SandboxPrimitive> {
     // Servo's content-process machinery ships a Seatbelt profile for macOS
-    // (part of the support matrix `engine_sandbox_support` mirrors). The two
-    // axes differ deliberately: we drive nothing ourselves, but the engine's
-    // containment story on this OS is real — availability now, enforcement
-    // when the process split lands.
+    // (part of the support matrix `engine_sandbox_support` mirrors). The
+    // containment story is real on x86-64 — availability now, enforcement
+    // when the process split lands. Apple Silicon falls out via the ISA
+    // axis: Servo skips every gaol-backed path on aarch64, so the combined
+    // answer there is None.
     Some(SandboxPrimitive::Seatbelt)
   }
 
@@ -48,7 +49,8 @@ mod tests {
     let p = DarwinPlatform;
     assert_eq!(p.name(), "macos");
     // Pin the current honest state: self-driven sandbox not yet implemented;
-    // the engine axis names Seatbelt because Servo's matrix covers macOS.
+    // the engine axis names Seatbelt because Servo's matrix covers x86-64
+    // macOS (aarch64 falls out via the ISA axis in `engine_sandbox_support`).
     assert_eq!(p.sandbox_primitive(), None);
     assert_eq!(p.engine_sandbox_primitive(), Some(SandboxPrimitive::Seatbelt));
     assert!(p.process_spawn_support().reduced_privilege_spawn);

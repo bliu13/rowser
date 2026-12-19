@@ -82,8 +82,8 @@ pub fn sandbox_status() -> Option<browser_platform::SandboxPrimitive> {
 
 /// Engine-side containment availability for this OS+ISA pair, mirroring
 /// Servo's content-process support matrix (gaol-backed kernel sandbox on
-/// x86-64/aarch64 Linux, Seatbelt on macOS; nothing elsewhere — Servo
-/// hard-exits on platforms it cannot contain).
+/// x86-64 Linux, Seatbelt on x86-64 macOS; nothing elsewhere — the engine
+/// has no profile to contain with there).
 ///
 /// This answers what the engine *could* be contained with once content runs
 /// in its own process — availability, never enforcement. A session is

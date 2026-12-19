@@ -5,8 +5,8 @@
 //! browser child processes use). Driving it from scratch means creating a
 //! container profile and launching content with a restricted token — but
 //! content processes are Servo's job (ADR-0001), and Servo's own support
-//! matrix hard-exits on Windows: its content-process machinery has no
-//! Windows profile to contain with.
+//! matrix offers nothing on Windows: its content-process machinery has no
+//! Windows profile, so content would run unsandboxed there.
 //!
 //! So both containment answers are `None` here, and that is the honest state
 //! rather than a gap to paper over:
@@ -56,9 +56,9 @@ impl Platform for WindowsPlatform {
   }
 
   fn engine_sandbox_primitive(&self) -> Option<SandboxPrimitive> {
-    // Servo hard-exits on platforms it cannot contain, and Windows is one of
-    // them (no content-process profile). Mirroring that matrix means
-    // reporting no engine containment — never implying parity.
+    // Servo has no Windows content-process profile: content would run
+    // unsandboxed there. Mirroring its matrix means reporting no engine
+    // containment — never implying parity.
     None
   }
 }
@@ -75,7 +75,7 @@ mod tests {
     assert_eq!(p.sandbox_primitive(), None);
     assert!(!p.process_spawn_support().reduced_privilege_spawn);
     assert!(!p.process_spawn_support().confine_at_spawn);
-    // Servo's matrix hard-exits on Windows: no engine containment either.
+    // Servo's matrix offers nothing on Windows: no engine containment.
     assert_eq!(p.engine_sandbox_primitive(), None);
   }
 

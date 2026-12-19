@@ -1,10 +1,11 @@
 //! RISC-V (rv64) ISA facts.
 //!
-//! Servo hard-exits on RISC-V targets: its content-process machinery has no
-//! profile to contain with there, the same as on Windows and Android. The
-//! engine containment matrix therefore answers "no" for this ISA regardless
-//! of OS — the workspace still builds and runs for RISC-V (it is a CI target
-//! row), it simply reports no containment instead of claiming some.
+//! Servo has no RISC-V containment: its content-process machinery carries no
+//! profile there (the same as on Windows, Android, and every aarch64
+//! target), so content would run unsandboxed. The engine containment matrix
+//! therefore answers "no" for this ISA regardless of OS — the workspace
+//! still builds and runs for RISC-V (it is a CI target row), it simply
+//! reports no containment instead of claiming some.
 //!
 //! See [`super::engine_sandbox_supported`] for how the two axes combine;
 //! this module states the ISA half only.

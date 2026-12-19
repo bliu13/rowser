@@ -66,9 +66,10 @@ pub trait Platform {
   fn sandbox_primitive(&self) -> Option<SandboxPrimitive>;
 
   /// The kernel containment primitive the *engine's* content-process machinery
-  /// can drive on this OS — Servo's gaol-backed kernel sandbox on Linux, its
-  /// Seatbelt profile on macOS, nothing elsewhere (Servo hard-exits on
-  /// platforms it cannot contain).
+  /// can drive on this OS — Servo's gaol-backed kernel sandbox on x86-64
+  /// Linux, its Seatbelt profile on x86-64 macOS; elsewhere the engine has
+  /// nothing to contain with and content would run unsandboxed. The ISA axis
+  /// narrows this further — see [`engine_sandbox_support`].
   ///
   /// This mirrors Servo's support matrix, not ours: it answers what the
   /// engine *could* be contained with once content runs in its own process,
@@ -235,9 +236,10 @@ impl Platform for Unsupported {
 ///
 /// The two axes stay separate until here: the OS axis is the selected
 /// [`Platform`]'s [`Platform::engine_sandbox_primitive`], the ISA axis is the
-/// `arch` module's `engine_sandbox_supported`. Where either says no — Windows, the
-/// BSDs, Redox, RISC-V and every other uncovered ISA — the answer is `None`
-/// and the caller reports no containment rather than claiming some.
+/// `arch` module's `engine_sandbox_supported`. Where either says no —
+/// Windows, the BSDs, Redox, RISC-V, and every non-x86-64 ISA (aarch64
+/// included) — the answer is `None` and the caller reports no containment
+/// rather than claiming some.
 ///
 /// This is *availability*, not enforcement: it answers "could Servo's
 /// machinery confine content here if it ran in its own process?". A running
