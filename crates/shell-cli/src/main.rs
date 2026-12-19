@@ -13,7 +13,7 @@
 use browser_config::BROWSER_NAME;
 use shell_cli::ConsoleShell;
 use shell_cli::repl::{self, Outcome};
-use std::io::{BufRead, Write, stdin, stdout};
+use std::io::{Write, stdin, stdout};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

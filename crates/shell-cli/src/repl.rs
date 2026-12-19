@@ -153,7 +153,7 @@ pub fn parse(line: &str) -> Result<Option<ReplCommand>, String> {
 }
 
 /// The single field a verb expects, or its usage error.
-fn one_field(rest: &str, usage: &str) -> Result<&str, String> {
+fn one_field<'a>(rest: &'a str, usage: &str) -> Result<&'a str, String> {
   let mut fields = rest.split_whitespace();
   let Some(field) = fields.next() else {
     return Err(format!("usage: {usage}"));
@@ -165,7 +165,7 @@ fn one_field(rest: &str, usage: &str) -> Result<&str, String> {
 }
 
 /// The two fields a verb expects, or its usage error.
-fn two_fields(rest: &str, usage: &str) -> Result<(&str, &str), String> {
+fn two_fields<'a>(rest: &'a str, usage: &str) -> Result<(&'a str, &'a str), String> {
   let mut fields = rest.split_whitespace();
   let (Some(first), Some(second)) = (fields.next(), fields.next()) else {
     return Err(format!("usage: {usage}"));
