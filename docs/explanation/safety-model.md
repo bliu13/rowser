@@ -20,12 +20,39 @@ mechanism is mechanical rather than conventional.
     pledge/unveil, Seatbelt, AppContainer) and fails closed when nothing can
     be enforced. A module must never claim a sandbox it cannot drive.
 
+ ## Mirroring the engine's containment matrix
+
+ Content-process containment is Servo's machinery to drive (ADR-0001), and
+ rowser mirrors its support matrix honestly instead of guessing at it. The
+ matrix spans two axes that stay separate until they meet in one plain
+ code path:
+
+ - **OS axis** (`browser-platform`'s `os/` modules): Servo's gaol-backed
+   kernel sandbox covers Linux, its Seatbelt profile covers macOS; there is
+   no profile at all elsewhere — Servo hard-exits on Windows, Android, iOS,
+   the BSDs, and Redox. `os/windows.rs` exists to report that truthfully:
+   AppContainer is documented as the Windows mechanism, nothing is driven, so
+   both containment answers are `None` rather than a claimed capability.
+ - **ISA axis** (`browser-platform`'s `arch/` modules): x86-64 and aarch64
+   are within the engine's matrix; RISC-V and every other uncovered ISA is
+   not, no matter which OS pairs with it.
+
+ `engine_sandbox_support()` combines the axes and fails closed wherever
+ either says no. The distinction the reports must always keep: that function
+ answers *availability* — what Servo could contain content with on this
+ machine if content ran in its own process. It never answers *enforcement*:
+ a running session is uncontained until the process split lands and actually
+ drives the profile, and every report (headless startup, logs) states both
+ halves separately.
+
 ## Why fail closed is the default
 
 Every "I don't know / not implemented yet" path in this codebase resolves
 to the least-privileged honest answer:
 
 - `Unsupported` platform → no sandbox reported, no reduced-privilege spawn.
+  (Every OS rowser builds for now selects a real module; the fallback stays
+  for anything new.)
 - Unknown view id in an event → rejected, unconditionally.
 - `permissions.brokered` off → still rejects unknown tabs; duplicates become
   possible, which is exactly the documented downgrade.

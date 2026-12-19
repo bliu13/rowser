@@ -18,10 +18,11 @@
 //!   must go through a crate or runtime query that is already audited;
 //!   the workspace forbids `unsafe` outright.
 //!
-//! No architecture-specific code exists yet — the workspace is portable
-//! Rust with fixed-width types and no ISA assumptions. This module is the
-//! designated landing zone so the first ISA-specific need has one obvious
-//! home instead of scattering `cfg(target_arch)` through other crates.
+//! The first ISA facts have landed: each per-ISA module answers whether the
+//! engine's content-process containment machinery (Servo's gaol/Seatbelt
+//! profiles) supports that instruction set, selected by the flat table in
+//! this file. The workspace otherwise remains portable Rust with fixed-width
+//! types and no ISA assumptions; further facts get their own homes here.
 //!
 //! ## Release builds and ISA targets
 //!
@@ -47,13 +48,63 @@
 //! requires an `unsafe` exemption in this workspace — that is a policy
 //! decision for a dedicated, audited module, not an inline change here.
 
+mod aarch64;
+mod riscv64;
+mod x86_64;
+
+/// Whether the engine's content-process containment machinery supports this
+/// instruction set — the ISA axis of the engine-containment matrix mirrored
+/// from Servo (`engine_sandbox_support` at the crate root).
+///
+/// This is a fact selection, not policy: the per-ISA modules state what the
+/// engine covers, and the combination with the OS axis happens in plain code
+/// at the crate root. The two axes never mix into one cfg predicate here or
+/// anywhere else — each `cfg(target_arch)` lives in this module only.
+pub(crate) fn engine_sandbox_supported() -> bool {
+  #[cfg(target_arch = "x86_64")]
+  {
+    x86_64::ENGINE_SANDBOX_SUPPORTED
+  }
+  #[cfg(target_arch = "aarch64")]
+  {
+    aarch64::ENGINE_SANDBOX_SUPPORTED
+  }
+  #[cfg(target_arch = "riscv64")]
+  {
+    riscv64::ENGINE_SANDBOX_SUPPORTED
+  }
+  // Every other ISA (32-bit ARM and friends): Servo's content-process
+  // machinery has no profile there, so containment fails closed.
+  #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+  {
+    false
+  }
+}
+
 #[cfg(test)]
 mod tests {
-  /// The arch module compiles on every supported target even with no
-  /// per-ISA submodules yet; this pins that.
+  use super::*;
+
+  // Each pin is a single-axis cfg: OS facts never appear here, and ISA
+  // facts never mix with them (see the module docs).
+
+  #[cfg(target_arch = "x86_64")]
   #[test]
-  fn arch_module_is_present_on_all_targets() {
-    // If this file compiles and this test runs, the module resolved.
-    // Nothing else to assert until ISA-specific code lands.
+  fn x86_64_supports_engine_containment() {
+    assert!(engine_sandbox_supported());
+  }
+
+  #[cfg(target_arch = "aarch64")]
+  #[test]
+  fn aarch64_supports_engine_containment() {
+    assert!(engine_sandbox_supported());
+  }
+
+  /// RISC-V is a shipped CI target row but outside Servo's containment
+  /// matrix: the build runs, the report claims nothing.
+  #[cfg(target_arch = "riscv64")]
+  #[test]
+  fn riscv64_reports_no_engine_containment() {
+    assert!(!engine_sandbox_supported());
   }
 }

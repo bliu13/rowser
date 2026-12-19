@@ -116,10 +116,18 @@ back; every inbound event passes `browser-sandbox` validation.
   adapter never sets it, so content runs in-process today. Servo hard-exits on
   platforms it cannot contain (Windows, Android, iOS, ARM/RISC-V targets) —
   mirror that honestly, never imply parity.
-- `sandbox.os_policy` is **declared but unenforced**. Platform modules
-  report `None` for containment; the broker surfaces an uncontained session.
-- `os/windows.rs` is **not written yet**. Unimplemented OSes select
-  `Unsupported` and fail closed.
+- `sandbox.os_policy` is **declared but unenforced**: the session stays
+  reported uncontained until the process split drives Servo's profiles. What
+  exists now is honest availability reporting: `browser-platform` mirrors
+  Servo's content-process containment matrix over two never-mixed axes (OS
+  modules + ISA modules), combined fail-closed by `engine_sandbox_support()`
+  and surfaced in the headless posture report — gaol-backed seccomp+namespaces
+  on x86-64/aarch64 Linux, Seatbelt on macOS, nothing elsewhere (Windows,
+  BSDs, Redox, RISC-V).
+- `os/windows.rs` **exists**: it names the OS truthfully and reports no
+  containment on either axis — AppContainer is documented but undriven, and
+  Servo hard-exits on Windows. `Unsupported` remains the fallback for any
+  OS rowser does not build for.
 - **Releases are tag-triggered** (ADR-0008): push `v*` → `release.yml`
   verifies tag↔version, runs `test-local.sh`, cross-builds five binaries
   (linux x86_64/aarch64 gnu, linux x86_64 musl, macOS aarch64, Windows

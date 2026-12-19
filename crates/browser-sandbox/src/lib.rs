@@ -80,6 +80,19 @@ pub fn sandbox_status() -> Option<browser_platform::SandboxPrimitive> {
   platform().sandbox_primitive()
 }
 
+/// Engine-side containment availability for this OS+ISA pair, mirroring
+/// Servo's content-process support matrix (gaol-backed kernel sandbox on
+/// x86-64/aarch64 Linux, Seatbelt on macOS; nothing elsewhere — Servo
+/// hard-exits on platforms it cannot contain).
+///
+/// This answers what the engine *could* be contained with once content runs
+/// in its own process — availability, never enforcement. A session is
+/// uncontained until the process split lands and actually drives the
+/// profile; reports must keep those two statements apart.
+pub fn engine_sandbox_support() -> Option<browser_platform::SandboxPrimitive> {
+  browser_platform::engine_sandbox_support()
+}
+
 /// Whether the current OS can spawn a reduced-privilege content process that
 /// is confined before any user code runs.
 pub fn can_confine_at_spawn() -> bool {
@@ -529,5 +542,16 @@ mod tests {
   fn deployment_environment_probe_is_safe_everywhere() {
     let env = deployment_environment();
     assert!(!env.containerized || env.packaging.is_some());
+  }
+
+  /// The mirrored engine matrix must be safe to query everywhere and never
+  /// name anything outside the primitive enum. The matrix itself — which
+  /// OS/ISA pairs answer what — is pinned in `browser-platform`.
+  #[test]
+  fn engine_sandbox_report_is_safe_everywhere() {
+    if let Some(primitive) = engine_sandbox_support() {
+      // Formatting pins that the answer is always a known variant.
+      let _ = format!("{primitive:?}");
+    }
   }
 }

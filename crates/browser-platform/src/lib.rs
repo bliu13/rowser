@@ -5,8 +5,8 @@
 //! This crate separates two orthogonal axes:
 //!
 //! - **Operating system** — `os/<name>.rs`, one file per OS
-//!   (`os/unix.rs`, `os/darwin.rs`; `os/windows.rs` to come), selected by the
-//!   flat `#[cfg]` table in this file.
+//!   (`os/unix.rs`, `os/darwin.rs`, `os/windows.rs`), selected by the flat
+//!   `#[cfg]` table in this file.
 //! - **Instruction set** — the `arch` module, one submodule per ISA
 //!   (`arch/x86_64.rs`, `arch/aarch64.rs`, `arch/riscv64.rs` as they are
 //!   needed). Architecture facts are CPU properties (cache lines, atomic
@@ -65,6 +65,20 @@ pub trait Platform {
   /// silently proceeding.
   fn sandbox_primitive(&self) -> Option<SandboxPrimitive>;
 
+  /// The kernel containment primitive the *engine's* content-process machinery
+  /// can drive on this OS — Servo's gaol-backed kernel sandbox on Linux, its
+  /// Seatbelt profile on macOS, nothing elsewhere (Servo hard-exits on
+  /// platforms it cannot contain).
+  ///
+  /// This mirrors Servo's support matrix, not ours: it answers what the
+  /// engine *could* be contained with once content runs in its own process,
+  /// which is why it differs from [`Platform::sandbox_primitive`] (what we
+  /// drive ourselves). Combined with the ISA axis by
+  /// [`engine_sandbox_support`]. Like every method here, it reports
+  /// availability — never an enforced session; a running session stays
+  /// reported uncontained until the process split actually confines it.
+  fn engine_sandbox_primitive(&self) -> Option<SandboxPrimitive>;
+
   /// The mechanism for spawning a reduced-privilege content process.
   fn process_spawn_support(&self) -> ProcessSpawnSupport;
 
@@ -91,6 +105,9 @@ pub enum SandboxPrimitive {
   /// Seatbelt / App Sandbox (macOS).
   Seatbelt,
   /// AppContainer (Windows).
+  ///
+  /// Not driven; see `os/windows.rs`. Servo's content-process machinery has
+  /// no Windows profile at all, so neither axis reports it today.
   AppContainer,
   /// Capsicum capability mode: `cap_enter(2)` restricts the process to
   /// operations on explicitly granted descriptors (`cap_rights_limit(2)`),
@@ -186,8 +203,9 @@ pub enum Packaging {
 
 /// Fallback for operating systems we have not implemented yet.
 ///
-/// Reports `None` sandboxing and no reduced-privilege spawn, so the broker
-/// fails closed and the user sees an honest "uncontained" state.
+/// Reports `None` on both containment axes (self-driven and engine) and no
+/// reduced-privilege spawn, so the broker fails closed and the user sees an
+/// honest "uncontained" state.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unsupported;
 
@@ -200,12 +218,36 @@ impl Platform for Unsupported {
     None
   }
 
+  fn engine_sandbox_primitive(&self) -> Option<SandboxPrimitive> {
+    None
+  }
+
   fn process_spawn_support(&self) -> ProcessSpawnSupport {
     ProcessSpawnSupport {
       reduced_privilege_spawn: false,
       confine_at_spawn: false,
     }
   }
+}
+
+/// Whether engine-side content-process containment can be driven on this
+/// OS+ISA combination — Servo's support matrix, mirrored honestly.
+///
+/// The two axes stay separate until here: the OS axis is the selected
+/// [`Platform`]'s [`Platform::engine_sandbox_primitive`], the ISA axis is the
+/// `arch` module's `engine_sandbox_supported`. Where either says no — Windows, the
+/// BSDs, Redox, RISC-V and every other uncovered ISA — the answer is `None`
+/// and the caller reports no containment rather than claiming some.
+///
+/// This is *availability*, not enforcement: it answers "could Servo's
+/// machinery confine content here if it ran in its own process?". A running
+/// session is uncontained until the process split lands and drives the
+/// profile; reports must never blur that line (hard rule: never claim a
+/// security capability that is not enforced).
+pub fn engine_sandbox_support() -> Option<SandboxPrimitive> {
+  platform()
+    .engine_sandbox_primitive()
+    .filter(|_| arch::engine_sandbox_supported())
 }
 
 /// The platform implementation for the OS being compiled for.
@@ -246,9 +288,6 @@ pub fn platform() -> os::darwin::DarwinPlatform {
   os::darwin::DarwinPlatform
 }
 
-// Windows: AppContainer confinement. The implementation module lands with the
-// first Windows-specific work; until then the honest fallback is used.
-//
 // Windows is deliberately NOT emulated in CI. GitHub Actions runs the
 // Windows matrix rows on real `windows-latest` runners, so the code is
 // compiled natively for `*-pc-windows-msvc` (a Tier 1 target with host
@@ -256,11 +295,9 @@ pub fn platform() -> os::darwin::DarwinPlatform {
 // that already runs natively, and it cannot validate Windows containment
 // anyway: AppContainer is enforced by the Windows kernel, which Wine does
 // not implement. Running here would prove less than the native build does.
-// TODO(win): add os/windows.rs with an AppContainer-backed Platform impl.
-// (Path is relative to this crate's src/.)
 #[cfg(target_os = "windows")]
-pub fn platform() -> Unsupported {
-  Unsupported
+pub fn platform() -> os::windows::WindowsPlatform {
+  os::windows::WindowsPlatform
 }
 
 /// Compile-time answer to "what OS are we on", for tests and diagnostics.
@@ -327,8 +364,42 @@ mod tests {
   fn unsupported_fails_closed() {
     let u = Unsupported;
     assert_eq!(u.sandbox_primitive(), None);
+    assert_eq!(u.engine_sandbox_primitive(), None);
     assert!(!u.process_spawn_support().reduced_privilege_spawn);
     assert!(!u.process_spawn_support().confine_at_spawn);
+  }
+
+  /// The combined answer must be the product of the two axes, whatever they
+  /// say on this host: the OS axis from the selected platform, the ISA axis
+  /// from the arch module. No cfg mixes the axes — the combination is plain
+  /// code over both facts.
+  #[test]
+  fn engine_support_is_the_product_of_both_axes() {
+    let os_axis = platform().engine_sandbox_primitive();
+    let isa_axis = arch::engine_sandbox_supported();
+    assert_eq!(engine_sandbox_support(), os_axis.filter(|_| isa_axis));
+  }
+
+  /// Linux's OS axis names the seccomp+namespaces stack (the ISA axis is
+  /// pinned separately in `arch`'s tests; this one never looks at it).
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn linux_engine_axis_is_seccomp_namespaces() {
+    assert_eq!(
+      platform().engine_sandbox_primitive(),
+      Some(SandboxPrimitive::SeccompNamespaces)
+    );
+  }
+
+  /// macOS's OS axis names Seatbelt — even though `sandbox_primitive`
+  /// (what we drive ourselves) is `None` there: the two questions are
+  /// different, and both answers must stay distinct.
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn macos_engine_axis_is_seatbelt() {
+    let p = platform();
+    assert_eq!(p.sandbox_primitive(), None);
+    assert_eq!(p.engine_sandbox_primitive(), Some(SandboxPrimitive::Seatbelt));
   }
 
   /// Linux must select seccomp; this pins the selector table.

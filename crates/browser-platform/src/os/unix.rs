@@ -4,7 +4,8 @@
 //! These share the `Platform` interface but differ in what the kernel offers:
 //!
 //! - **Linux** — seccomp-bpf, namespaces, Landlock (driven: reported via
-//!   `SeccompNamespaces`).
+//!   `SeccompNamespaces`; the engine axis mirrors Servo's gaol-backed kernel
+//!   sandbox, which covers x86-64/aarch64 Linux).
 //! - **FreeBSD** — Capsicum (`cap_enter(2)` / `cap_rights_limit(3)`) places a
 //!   process into capability mode, restricting it to explicitly granted
 //!   descriptors; jails add a second, external layer. Not yet driven.
@@ -35,6 +36,7 @@ use crate::{DeploymentEnvironment, MacPolicy, Packaging, Platform, ProcessSpawnS
 pub struct UnixPlatform {
   os: &'static str,
   sandbox: Option<SandboxPrimitive>,
+  engine_sandbox: Option<SandboxPrimitive>,
   spawn: ProcessSpawnSupport,
 }
 
@@ -45,6 +47,10 @@ impl UnixPlatform {
       // seccomp-bpf + namespaces are the established containment stack;
       // Landlock is additive and detected separately at runtime.
       sandbox: Some(SandboxPrimitive::SeccompNamespaces),
+      // Servo's content-process machinery drives the same stack via its
+      // gaol profiles on x86-64/aarch64 Linux (the ISA axis is checked
+      // separately; RISC-V Linux gets no containment from either side).
+      engine_sandbox: Some(SandboxPrimitive::SeccompNamespaces),
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
         confine_at_spawn: true,
@@ -93,6 +99,8 @@ impl UnixPlatform {
       // TODO: drive Capsicum (cap_enter + cap_rights_limit) or a jail.
       // Not yet enforced, so we report no sandbox rather than overstate.
       sandbox: None,
+      // Servo's content-process matrix does not cover FreeBSD.
+      engine_sandbox: None,
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
         confine_at_spawn: false,
@@ -106,6 +114,8 @@ impl UnixPlatform {
       // TODO: no pledge(2) on NetBSD (OpenBSD-originated). rlimits and
       // systrace are the available tools; not yet driven.
       sandbox: None,
+      // Servo's content-process matrix does not cover NetBSD.
+      engine_sandbox: None,
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
         confine_at_spawn: false,
@@ -122,6 +132,8 @@ impl UnixPlatform {
       // This constructor is untested on a real OpenBSD target: rustup
       // does not distribute the std on stable.
       sandbox: None,
+      // Servo's content-process matrix does not cover OpenBSD.
+      engine_sandbox: None,
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
         confine_at_spawn: false,
@@ -135,6 +147,10 @@ impl UnixPlatform {
       // Redox containment is capability-based at the kernel level; the
       // driving code is not written yet.
       sandbox: None,
+      // Servo's content-process matrix does not cover Redox; its kernel
+      // capability model differs from Unix entirely and would need its own
+      // design pass before any containment work.
+      engine_sandbox: None,
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: false,
         confine_at_spawn: false,
@@ -150,6 +166,10 @@ impl Platform for UnixPlatform {
 
   fn sandbox_primitive(&self) -> Option<SandboxPrimitive> {
     self.sandbox
+  }
+
+  fn engine_sandbox_primitive(&self) -> Option<SandboxPrimitive> {
+    self.engine_sandbox
   }
 
   fn process_spawn_support(&self) -> ProcessSpawnSupport {
@@ -205,6 +225,9 @@ mod tests {
     let p = UnixPlatform::linux();
     assert_eq!(p.name(), "linux");
     assert_eq!(p.sandbox_primitive(), Some(SandboxPrimitive::SeccompNamespaces));
+    // The engine axis names the same stack: Servo's gaol profiles drive
+    // seccomp-bpf + namespaces for content processes on Linux.
+    assert_eq!(p.engine_sandbox_primitive(), Some(SandboxPrimitive::SeccompNamespaces));
     assert!(p.process_spawn_support().confine_at_spawn);
   }
 
@@ -214,6 +237,7 @@ mod tests {
     let p = UnixPlatform::freebsd();
     assert_eq!(p.name(), "freebsd");
     assert_eq!(p.sandbox_primitive(), None);
+    assert_eq!(p.engine_sandbox_primitive(), None);
     assert!(p.process_spawn_support().reduced_privilege_spawn);
     assert!(!p.process_spawn_support().confine_at_spawn);
   }
@@ -226,6 +250,7 @@ mod tests {
     for (p, name) in [(UnixPlatform::netbsd(), "netbsd"), (UnixPlatform::openbsd(), "openbsd")] {
       assert_eq!(p.name(), name);
       assert_eq!(p.sandbox_primitive(), None);
+      assert_eq!(p.engine_sandbox_primitive(), None);
       assert!(p.process_spawn_support().reduced_privilege_spawn);
       assert!(!p.process_spawn_support().confine_at_spawn);
     }
@@ -236,6 +261,7 @@ mod tests {
     let p = UnixPlatform::redox();
     assert_eq!(p.name(), "redox");
     assert_eq!(p.sandbox_primitive(), None);
+    assert_eq!(p.engine_sandbox_primitive(), None);
     assert!(!p.process_spawn_support().reduced_privilege_spawn);
   }
 

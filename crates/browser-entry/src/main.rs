@@ -454,6 +454,16 @@ fn headless_main(webdriver_port: Option<u16>) -> ExitCode {
     Some(primitive) => log::info!("sandbox primitive available: {primitive:?}"),
     None => log::info!("no sandbox primitive on this OS: session is uncontained"),
   }
+  // Engine-side containment: what Servo's content-process machinery could
+  // confine with on this OS+ISA pair (its support matrix, mirrored). This is
+  // availability, not enforcement — the session stays uncontained until the
+  // process split lands, and the report keeps the two statements apart.
+  match browser_sandbox::engine_sandbox_support() {
+    Some(primitive) => {
+      log::info!("engine content-process containment available here: {primitive:?} (not enforced yet)")
+    }
+    None => log::info!("no engine content-process containment on this OS/arch"),
+  }
 
   // Stub session: open a tab and drain whatever the engine reports. Real
   // rendering, event loop, and window lifecycle land with the Servo adapter.

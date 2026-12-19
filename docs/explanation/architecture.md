@@ -109,15 +109,21 @@ graph TB
     lib["lib.rs: cfg selector table + Platform trait"]
     os["os.rs: single OS gating point"]
     unix["os/unix.rs, os/darwin.rs"]
-    win["os/windows.rs (to come)"]
-    arch["arch.rs: ISA landing zone"]
+    win["os/windows.rs: honest AppContainer posture"]
+    arch["arch.rs + per-ISA modules: engine containment facts"]
 
     lib --> os --> unix
-    os -.-> win
+    os --> win
     lib --> arch
 ```
 
 Audit rule: "what happens on OS X" = one selector line + one file.
+
+The two axes meet in exactly one place — `engine_sandbox_support()`, plain
+code over the OS module's engine answer and the ISA module's support fact —
+mirroring Servo's content-process containment matrix (gaol on Linux,
+Seatbelt on macOS, nothing elsewhere) without ever mixing axes into one cfg
+predicate. Availability only: enforcement lands with the process split.
 
 ## Why
 
@@ -133,11 +139,13 @@ Audit rule: "what happens on OS X" = one selector line + one file.
 
 ## Known gaps
 
-`sandbox.os_policy` unenforced; split mode is a thread; `os/windows.rs`
-unwritten; OpenBSD source-compatible but untested (no stable rustup std);
-automation declared and gated; frame capture served over the request's reply
-channel, with Servo's WebDriver server available behind `--webdriver-port`
-(ADR-0006); no CDP-style DOM or network surface yet;
+`sandbox.os_policy` unenforced; split mode is a thread; Windows reports no
+containment on either axis (`os/windows.rs` names the OS truthfully but
+drives nothing — Servo hard-exits there); OpenBSD source-compatible but
+untested (no stable rustup std); automation declared and gated; frame
+capture served over the request's reply channel, with Servo's WebDriver
+server available behind `--webdriver-port` (ADR-0006); no CDP-style DOM or
+network surface yet;
 media playback unimplemented (specified in
 [Media delegation](#media-delegation) above as Servo's GStreamer stack,
 hardware-decode preferred, software fallback mandatory).
