@@ -40,8 +40,9 @@ use euclid::Point2D;
 use servo::{
   Code, DeviceIntPoint, DeviceIntRect, EventLoopWaker, InputEvent as ServoInputEvent, InputEventId, InputEventResult,
   KeyState, KeyboardEvent, LoadStatus, Location, MediaSessionEvent, MediaSessionPlaybackState, Modifiers, MouseButton,
-  MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext,
-  WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode, opts::Opts,
+  MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder, ServoDelegate,
+  ServoError, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta,
+  WheelEvent, WheelMode, opts::Opts,
 };
 use url::Url;
 
@@ -93,6 +94,10 @@ pub(crate) struct ViewSurface {
   /// export the view's rendered frame (`paint_views`).
   pub(crate) context: Rc<SoftwareRenderingContext>,
   pub(crate) webview: WebView,
+  /// Whether the first frame has already been exported and logged. The log
+  /// proves the render -> readback -> store chain works for this view once,
+  /// without flooding the log on every repaint after it.
+  exported_first_frame: bool,
 }
 
 /// Create the rendering context for one view at `size`, failing closed the
@@ -162,6 +167,10 @@ impl WebViewDelegate for EngineDelegate {
 
   fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
     if let Some(id) = self.lookup(&webview) {
+      // Log the raw status: a load that never leaves `Started` (or never
+      // reaches `Complete`) is the first thing to check when a tab stays
+      // blank, and the event alone carries no detail beyond the mapped state.
+      log::info!("view {id}: load status {status:?}");
       self.push(Event::LoadState {
         id,
         state: map_load_status(status),
@@ -260,6 +269,26 @@ impl EngineDelegate {
   }
 }
 
+/// Servo's process-level delegate. The crate default (`DefaultServoDelegate`)
+/// swallows every notification — including `LostConnectionWithBackend`, the
+/// unrecoverable loss of the engine backend that leaves every page blank and
+/// silent. rowser logs these instead, so a dead engine shows up in the log
+/// rather than as a mystery white tab. Reacting per view (marking tabs
+/// crashed) waits on a protocol event for engine health; logging is the
+/// visible half for now.
+struct EngineErrorDelegate;
+
+impl ServoDelegate for EngineErrorDelegate {
+  fn notify_error(&self, error: ServoError) {
+    match error {
+      ServoError::LostConnectionWithBackend => {
+        log::error!("servo lost its connection with the web engine backend: pages can no longer load or render")
+      }
+      other => log::error!("servo reported an engine error: {other:?}"),
+    }
+  }
+}
+
 /// Map Servo's load status onto the protocol's [`LoadState`]. Servo's
 /// `HeadParsed`/`Stopped` have no protocol equivalent yet; both collapse
 /// conservatively rather than inventing wire variants.
@@ -339,6 +368,9 @@ pub fn run(
     .opts(opts)
     .event_loop_waker(Box::new(waker))
     .build();
+  // The default delegate is silent; give Servo one that logs engine errors
+  // instead (see [`EngineErrorDelegate`]).
+  servo.set_delegate(Rc::new(EngineErrorDelegate));
 
   let id_by_view = Rc::new(RefCell::new(HashMap::new()));
   let queue = Rc::new(RefCell::new(VecDeque::with_capacity(EVENT_QUEUE_CAPACITY.min(64))));
@@ -509,6 +541,11 @@ fn paint_views(views: &mut HashMap<ViewId, ViewSurface>, delegate: &Rc<EngineDel
       log::warn!("could not export frame {name} for view {id}");
       continue;
     }
+    if !surface.exported_first_frame {
+      surface.exported_first_frame = true;
+      // Once per view: proves the render -> readback -> store chain works.
+      log::info!("view {id}: exported first frame ({width}x{height})");
+    }
     push_with_backpressure(
       &mut delegate.queue.borrow_mut(),
       Event::FrameReady {
@@ -583,11 +620,20 @@ fn handle_command(
       // The newest view is what a driver session interacts with until the
       // driver selects another.
       *selected = Some(webview_id);
-      views.insert(id, ViewSurface { context, webview });
+      log::info!("view {id}: serving {url} at {}x{}", size.width, size.height);
+      views.insert(
+        id,
+        ViewSurface {
+          context,
+          webview,
+          exported_first_frame: false,
+        },
+      );
     }
     Command::Navigate { id, url } => {
       match (views.get(&id), Url::parse(&url)) {
         (Some(surface), Ok(parsed)) => {
+          log::info!("view {id}: navigating to {url}");
           surface.webview.load(parsed);
           // The engine reports its own progress and completion through the
           // delegate (UrlChanged, LoadState). Say "started" now so a driver

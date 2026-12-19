@@ -432,6 +432,13 @@ impl Shell {
             self.captured.insert(id, handle);
           }
         }
+        browser_protocol::Event::LoadState { id, state } => {
+          // The broker tracks no load state of its own yet (the UI shows a
+          // frame or a placeholder instead). Log it so a run with logging on
+          // shows whether the load reached the broker — the engine logs its
+          // side of the same transition.
+          log::debug!("view {id}: load state {state:?}");
+        }
         _ => {}
       }
     }
