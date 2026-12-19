@@ -26,6 +26,11 @@ publish = false
 # `aws-lc-rs` is Servo's default Rustls crypto provider; dropping it would
 # break every `https://` load (the proof-of-life URL is https), so it stays
 # on explicitly even though we opt out of Servo's other defaults.
+#
+# `js_jit` is Servo's default SpiderMonkey JIT, re-enabled for the same
+# reason: with it off, JS runs interpreter-only and real pages crawl. It
+# also decides how mozjs_sys obtains SpiderMonkey (see the note above the
+# Servo-facing deps).
 servo = [
   "dep:servo",
   "dep:url",
@@ -37,6 +42,7 @@ servo = [
   "servo/bundled",
   "servo/harfrust",
   "servo/aws-lc-rs",
+  "servo/js_jit",
 ]
 
 [dependencies]
@@ -54,11 +60,14 @@ log = { workspace = true }
 # cargo unifies to one copy of each.
 crossbeam-channel = { workspace = true }
 
-# `js_jit` is deliberately off for now. mozjs_sys falls back to building
-# SpiderMonkey from source, which is slow, but it keeps the toolchain and
-# memory footprint down while the engine is still being stood up. Turn it on
-# once we are actually browsing pages and runtime speed matters more than
-# build time.
+# The `servo/js_jit` feature re-enables Servo's default SpiderMonkey JIT.
+# It decides how mozjs_sys obtains SpiderMonkey: with jit + intl enabled,
+# mozjs_sys downloads a prebuilt per-target archive from the servo/mozjs
+# release tagged with mozjs_sys's own version, falling back to a source
+# build if the download fails. Targets without a published asset (RISC-V,
+# the BSDs, Redox) compile from source with JIT on; with jit off,
+# SpiderMonkey always compiles from source. `intl` is always passed
+# through by servo-script, so jit is the switch that selects the download.
 #
 # Servo-facing deps, all behind the `servo` feature so the stub and the
 # cross-target matrix never see them. Versions mirror the Servo release's
@@ -97,9 +106,10 @@ webdriver_server = { package = "servo-webdriver-server", version = "0.9", option
 euclid = { version = "0.22", optional = true }
 
 # Real engine, from the crates.io release (published by the Servo project
-# with every release). default-features = false: skip the devtools/js_jit/
-# clipboard defaults a navigation-first adapter does not need; multiprocess
-# and the shaping/crypto backends come in via the `servo` feature above.
+# with every release). default-features = false: skip the devtools and
+# clipboard defaults a navigation-first adapter does not need (`js_jit` is
+# deliberately re-enabled — see the note above); multiprocess and the
+# shaping/crypto backends come in via the `servo` feature above.
 #
 # The `multiprocess` cargo feature compiles Servo's content-process paths,
 # including the `run_content_process` entry the binaries dispatch to. The
