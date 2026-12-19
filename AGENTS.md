@@ -46,6 +46,7 @@ crates/
   browser-frames/           # process-wide render-frame store (dependency-free leaf)
   browser-engine-servo/     # Servo adapter: stub (default) + real engine behind the `servo` feature (src/servo_adapter.rs, src/webdriver.rs; all FFI lives here)
   shell-iced/               # presentation only; validates inbound events; design tokens in src/theme.rs
+  shell-cli/                # headless console REPL shell; second shell over the same broker seam
   browser-entry/            # thin binary entry point
 docs/                       # Diátaxis + C4 mermaid
 LICENSE                     # MPL-2.0 (same as Servo)
@@ -169,6 +170,12 @@ back; every inbound event passes `browser-sandbox` validation.
   only, size-capped, so `file:`/`data:`/`javascript:`/`about:` can never
   reach the engine by accident (`Shell::open_tab` returns `None`,
   `Shell::navigate` returns `false`, no command on the wire).
+- A **second shell exists as a portability proof**: `crates/shell-cli` drives
+  the same engine/broker seam from a headless console REPL (no frames, no
+  iced). Its wiring deliberately duplicates `shell-iced`'s broker path
+  instead of sharing a base crate, so drift between the two frontends stays
+  visible. The binary installs no logging backend — `log` calls are quiet
+  no-ops and the REPL reports on stdout.
 
 ## Validation
 

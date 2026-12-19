@@ -5,6 +5,7 @@ Dependencies flow inward (verified against each crate's `Cargo.toml`):
 ```mermaid
 graph TD
     entry["browser-entry (bin) — installs the logging backend (env_logger)"]
+    cli["shell-cli (bin) — console REPL; no logging backend"]
     shell["shell-iced"]
     core["browser-core"]
     sandbox["browser-sandbox"]
@@ -33,6 +34,13 @@ graph TD
     shell --> config
     shell --> log
 
+    cli --> core
+    cli --> sandbox
+    cli --> engine
+    cli --> protocol
+    cli --> config
+    cli --> log
+
     core --> protocol
     core --> config
     core --> log
@@ -48,7 +56,7 @@ graph TD
     engine --> log
 ```
 
-The shell and the binary each depend on several crates directly — that is
+The shells and the binaries each depend on several crates directly — that is
 composition, not a layering violation: policy still lives in the inner
 crates, and nothing points outward.
 
@@ -62,6 +70,7 @@ crates, and nothing points outward.
 | `browser-sandbox`      | Hostile-input validation (incl. `validate_navigable_url`: http/https only); sandbox + deployment status                      | protocol, config, platform, log, url (+ crossbeam in tests only)       | relax unknown-view rejection via config          |
 | `browser-engine-servo` | Servo adapter: stub (default) + real engine behind `servo`; all FFI lives here                                               | protocol, config, frames, log, crossbeam (+ Servo deps behind `servo`) | depend on sandbox (shell validates inbound)      |
 | `shell-iced`           | Presentation, input forwarding; validates inbound events; design tokens in `theme.rs`                                        | core, sandbox, engine, frames, protocol, config, log, iced             | hold secrets or policy                           |
+| `shell-cli` (bin)      | Console REPL shell over the broker seam; validates inbound events; no frames, no driver hosting                              | core, sandbox, engine, protocol, config, log, crossbeam                | hold secrets or policy                           |
 | `browser-entry` (bin)  | Thin entry point + startup report; installs the logging backend                                                              | shell-iced + every crate above, composed directly; log + env_logger    | contain logic worth auditing                     |
 
 **Invariants:** fixed-width wire types only (no `usize`);

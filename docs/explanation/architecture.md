@@ -31,6 +31,7 @@ only thing crossing the boundary is protocol messages.
 graph TB
     subgraph broker["Privileged broker (UI thread)"]
         shell["shell-iced"]
+        cli["shell-cli (headless console REPL)"]
         core["browser-core"]
         sandbox["browser-sandbox"]
         config["browser-config"]
@@ -46,6 +47,9 @@ graph TB
     shell --> sandbox
     shell --> engine
     shell --> frames
+    cli --> core
+    cli --> sandbox
+    cli --> engine
     core --> proto
     core --> config
     sandbox --> proto
@@ -55,8 +59,15 @@ graph TB
     engine --> config
     engine --> frames
     shell -.->|"typed channels"| proto
+    cli -.->|"typed channels"| proto
     proto -.->|"typed channels"| engine
 ```
+
+The broker side has two frontends: `shell-iced` (windowed) and `shell-cli`
+(headless console REPL). Both host the same `browser-core` broker over the
+same typed seam; the console renders no frames and hosts no driver server.
+The wiring between them is deliberately duplicated — a shared "shell base"
+would hide exactly the drift the pair exists to detect.
 
 Trust flows inward; **content is hostile on the way back** — every inbound
 event passes sandbox validation before the broker applies it.

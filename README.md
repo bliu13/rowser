@@ -43,6 +43,7 @@ checks (`cargo-deny`), and repo-wide linting (MegaLinter).
 | `browser-sandbox`      | Containment status and hostile-input validation.                       |
 | `browser-engine-servo` | Servo adapter (currently a stub; see below).                           |
 | `shell-iced`           | Presentation and input forwarding. Holds no secrets or policy.         |
+| `shell-cli`            | Headless console shell (REPL) over the same broker seam.               |
 | `browser-entry`        | Thin binary entry point; composing the crates above.                   |
 
 Detailed crate boundaries and dependency rules are documented in

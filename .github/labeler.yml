@@ -38,6 +38,7 @@ shell:
   - changed-files:
       - any-glob-to-any-file:
           - "crates/shell-iced/**"
+          - "crates/shell-cli/**"
 
 config:
   - changed-files:

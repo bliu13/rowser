@@ -7600,6 +7600,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "shell-cli"
+version = "0.1.0"
+dependencies = [
+ "browser-config",
+ "browser-core",
+ "browser-engine-servo",
+ "browser-protocol",
+ "browser-sandbox",
+ "crossbeam-channel",
+ "log",
+]
+
+[[package]]
 name = "shell-iced"
 version = "0.1.0"
 dependencies = [

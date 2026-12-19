@@ -9,6 +9,7 @@ members = [
   "crates/browser-frames",
   "crates/browser-engine-servo",
   "crates/shell-iced",
+  "crates/shell-cli",
   "crates/browser-entry",
 ]
 

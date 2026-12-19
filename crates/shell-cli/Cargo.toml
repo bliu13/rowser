@@ -1,0 +1,31 @@
+[package]
+name = "shell-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+description = "Headless console shell: a REPL over the same broker seam as the windowed shell."
+# Not published to crates.io; see browser-protocol for the rationale.
+publish = false
+
+[[bin]]
+name = "shell-cli"
+path = "src/main.rs"
+
+[dependencies]
+browser-protocol = { workspace = true }
+browser-config = { workspace = true }
+browser-core = { workspace = true }
+browser-sandbox = { workspace = true }
+browser-engine-servo = { workspace = true }
+# Facade only: no backend is installed by this crate or its binary, so the
+# `log` calls here are quiet no-ops; the REPL reports through stdout instead
+# (see main.rs). browser-entry owns the logging backend for the windowed
+# session.
+log = { workspace = true }
+# Transport for the shell <-> engine seam; same channel type the engine
+# adapter hands the shell (ADR-0005).
+crossbeam-channel = { workspace = true }
+
+[lints]
+workspace = true
