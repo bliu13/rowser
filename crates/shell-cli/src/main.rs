@@ -11,12 +11,23 @@
 //! REPL message on stdout.
 
 use browser_config::BROWSER_NAME;
-use shell_cli::repl::{self, Outcome};
 use shell_cli::ConsoleShell;
-use std::io::{stdin, stdout, BufRead, Write};
+use shell_cli::repl::{self, Outcome};
+use std::io::{BufRead, Write, stdin, stdout};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+  // Servo's content-process re-exec (ADR-0001): this binary can host the
+  // real engine when built with `browser-engine-servo/servo`, in which
+  // case Servo may relaunch it with `--content-process <token>`. Handle
+  // that before the REPL banner — a content process is not a console
+  // session. (The stub build has no content processes to host; a stray
+  // pair is reported, never run.)
+  if browser_engine_servo::maybe_run_content_process(&std::env::args().collect::<Vec<_>>()) {
+    // Unreachable: handling the pair ends the process inside Servo.
+    return ExitCode::SUCCESS;
+  }
+
   println!("{BROWSER_NAME} console shell");
   println!("the same broker as the windowed shell, behind a text prompt.");
   println!("type `help` for commands; `quit` to leave.");

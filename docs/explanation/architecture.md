@@ -22,10 +22,14 @@ memory safety — the approach Chromium and Firefox take.
 
 ## Level 2 — Containers
 
-Split mode is a thread today; the dashed boundary is the intended process
-split, which the same contract already supports. Concurrency is OS threads +
-typed channels (ADR-0005): the engine worker is a separate thread, and the
-only thing crossing the boundary is protocol messages.
+With the `servo` feature, Split mode runs real content processes: Servo's
+multiprocess machinery re-execs the binary with `--content-process <token>`
+for each child, and both entry binaries dispatch that pair before any shell
+startup. The stub build still runs both modes as threads. Concurrency is OS
+threads + typed channels (ADR-0005): the broker's seam carries only protocol
+messages; content processes sit behind Servo's own IPC. Those processes are
+unsandboxed today — containment enforcement is a separate switch (see Known
+gaps).
 
 ```mermaid
 graph TB
@@ -36,7 +40,7 @@ graph TB
         sandbox["browser-sandbox"]
         config["browser-config"]
     end
-    subgraph worker["Engine worker (thread today, process later)"]
+    subgraph worker["Engine worker (thread; Servo split adds content processes)"]
         engine["browser-engine-servo (stub; real Servo behind the servo feature)"]
     end
     proto["browser-protocol"]
@@ -75,10 +79,12 @@ event passes sandbox validation before the broker applies it.
 Rendered frames never ride the event channel: the engine publishes RGBA
 pixels into the process-wide `browser-frames` store and announces them with a
 `FrameReady` event carrying only the store name; the shell pulls the frame
-when it needs to render. Same process today, so this is a plain shared store;
-the store name is already an IPC-safe descriptor, so the split into separate
-processes moves the pixels behind a shared-memory handle without a protocol
-change.
+when it needs to render. Painting (WebRender) stays in the browser process
+even in Servo's split mode — content processes do not paint — so the store
+remains a plain in-process shared store even when content runs in child
+processes. The store name is already an IPC-safe descriptor, so pixels that
+ever do cross a boundary could move behind a shared-memory handle without a
+protocol change.
 
 The same channel seam is the browser's automation surface: an external
 driver (test harness or LLM) reaches the shell through injected channels and
@@ -151,7 +157,9 @@ enforcement lands with the process split.
 
 ## Known gaps
 
-`sandbox.os_policy` unenforced; split mode is a thread; Windows reports no
+`sandbox.os_policy` unenforced — Servo's split content processes exist but
+are unsandboxed until enforcement lands (the stub build's split is still a
+thread); Windows reports no
 containment on either axis (`os/windows.rs` names the OS truthfully but
 drives nothing — Servo has no Windows profile at all); OpenBSD source-compatible but
 untested (no stable rustup std); automation declared and gated; frame

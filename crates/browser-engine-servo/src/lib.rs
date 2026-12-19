@@ -16,6 +16,12 @@
 //! runtime): std-shaped `Sender`/`Receiver` that also support `select!`,
 //! which the real adapter needs to multiplex its event-loop waker with
 //! broker commands without polling.
+//!
+//! The binaries also own one piece of engine wiring directly: when the
+//! split runs, Servo relaunches this binary with `--content-process
+//! <token>` for each content process, and that pair is dispatched through
+//! [`maybe_run_content_process`] before any shell startup, so a content
+//! process never reaches browser code paths (ADR-0001).
 
 use browser_config::{FeatureConfig, keys};
 use browser_protocol::{Command, Event};
@@ -218,8 +224,14 @@ impl EngineAdapter {
   }
 }
 
-/// Spawn the engine worker (thread for in-process mode; reduced-privilege
-/// process for split mode). Returns the broker-side endpoints.
+/// Spawn the engine worker and return the broker-side endpoints.
+///
+/// Topology follows `mode`: with the stub engine both modes are threads.
+/// With the `servo` feature, `InProcess` runs Servo single-process on the
+/// worker thread while `Split` turns on Servo's own content-process
+/// machinery (`opts.multiprocess`): web content then runs in real child
+/// processes. Those processes are unsandboxed today — kernel containment
+/// (`opts.sandbox`) lands with enforcement, not topology (ADR-0001).
 ///
 /// `webdriver_port`, when `Some`, asks the real adapter to start Servo's
 /// WebDriver HTTP server on that port so external drivers can drive the
@@ -241,7 +253,8 @@ pub fn spawn(mode: SpawnMode, webdriver_port: Option<u16>) -> (Sender<Command>, 
     // engine runs on one dedicated worker thread; the waker pings its event
     // loop from whatever thread Servo calls it on. The broker never blocks
     // on it: commands and events cross only through these channels.
-    std::thread::spawn(move || servo_adapter::run(to_shell, from_shell, webdriver_port));
+    // `mode` decides Servo's own topology: Split asks for content processes.
+    std::thread::spawn(move || servo_adapter::run(to_shell, from_shell, webdriver_port, mode));
   }
   #[cfg(not(feature = "servo"))]
   {
@@ -277,6 +290,83 @@ pub fn spawn_mode_for(config: &FeatureConfig) -> SpawnMode {
 pub enum SpawnMode {
   InProcess,
   Split,
+}
+
+/// Servo's re-exec flag for content processes: `spawn_multiprocess` in
+/// servo-constellation relaunches the current binary with
+/// `--content-process <token>`, where the token is an `ipc-channel`
+/// one-shot address the child uses to receive its initial state from the
+/// browser process.
+const CONTENT_PROCESS_FLAG: &str = "--content-process";
+
+/// Pure scan of `args` for Servo's content-process re-exec pair.
+///
+/// `Ok(None)` when the pair is absent; `Err` when the flag is present but
+/// its token is missing — a malformed invocation (our own spawn bug or a
+/// manual one), never something to paper over. Split from
+/// [`maybe_run_content_process`] so the parsing is testable without running
+/// Servo.
+fn content_process_token(args: &[String]) -> Result<Option<String>, String> {
+  let Some(pos) = args.iter().position(|arg| arg == CONTENT_PROCESS_FLAG) else {
+    return Ok(None);
+  };
+  match args.get(pos + 1) {
+    Some(token) => Ok(Some(token.clone())),
+    None => Err(format!("{CONTENT_PROCESS_FLAG} needs its IPC token after it")),
+  }
+}
+
+/// Servo's content-process re-exec entry (ADR-0001).
+///
+/// When the process split runs, Servo relaunches this very binary with
+/// `--content-process <token>` to start each content process. Call this
+/// before any other startup work: when the pair is present, Servo's
+/// content-process loop takes over the process and never returns to normal
+/// startup; otherwise this returns false and the caller proceeds as usual.
+///
+/// The stub build has no content-process machinery — Servo is not here to
+/// re-exec — so it always returns false; a stray flag is reported, not run.
+pub fn maybe_run_content_process(args: &[String]) -> bool {
+  content_process_dispatch(args)
+}
+
+/// Servo build: run the pair, or reject it. A well-formed token hands the
+/// process to Servo's content loop, which never returns; a malformed pair is
+/// our own spawn bug (or a manual one) and exits rather than starting a
+/// browser session from a process Servo believes is a content worker.
+#[cfg(feature = "servo")]
+fn content_process_dispatch(args: &[String]) -> bool {
+  match content_process_token(args) {
+    Ok(None) => false,
+    Ok(Some(token)) => {
+      log::debug!("running as a Servo content process");
+      servo_adapter::run_servo_content_process(token);
+      // Servo's content loop does not hand control back; if it ever
+      // returns, the process's job is done. Exit rather than fall
+      // through to browser startup from a non-browser process.
+      std::process::exit(0)
+    }
+    Err(message) => {
+      eprintln!("{}: {message}", browser_config::BROWSER_NAME);
+      std::process::exit(2)
+    }
+  }
+}
+
+/// Stub build: Servo is not here to re-exec, so there are no content
+/// processes to host. Report anything resembling the pair rather than run
+/// it; both builds drive the same pure scan, so its tests cover every build.
+#[cfg(not(feature = "servo"))]
+fn content_process_dispatch(args: &[String]) -> bool {
+  match content_process_token(args) {
+    Ok(Some(_)) => eprintln!(
+      "{}: {CONTENT_PROCESS_FLAG} requires building with --features servo",
+      browser_config::BROWSER_NAME
+    ),
+    Err(message) => eprintln!("{}: {message}", browser_config::BROWSER_NAME),
+    Ok(None) => {}
+  }
+  false
 }
 
 #[cfg(test)]
@@ -456,6 +546,27 @@ mod tests {
   #[test]
   fn spawn_modes_are_distinct_values() {
     assert_ne!(SpawnMode::InProcess, SpawnMode::Split);
+  }
+
+  /// The content-process re-exec scan is pure and honest: no pair → None,
+  /// well-formed pair → its token, malformed pair (flag without a token) →
+  /// Err. Both builds drive the same scan, so this runs everywhere.
+  #[test]
+  fn content_process_scan_is_pure_and_honest() {
+    let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    assert!(content_process_token(&args(&[])).expect("empty scan").is_none());
+    assert!(
+      content_process_token(&args(&["rowser"]))
+        .expect("pairless scan")
+        .is_none()
+    );
+    assert_eq!(
+      content_process_token(&args(&["rowser", "--content-process", "tok-123"]))
+        .expect("well-formed pair")
+        .as_deref(),
+      Some("tok-123")
+    );
+    assert!(content_process_token(&args(&["rowser", "--content-process"])).is_err());
   }
 
   /// The stub adapter can be driven directly (no worker thread): this pins

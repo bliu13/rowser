@@ -107,16 +107,19 @@ back; every inbound event passes `browser-sandbox` validation.
   frame and renders it in the viewport via `Handle::from_rgba` (no codec in
   the path). A loading placeholder shows the tab URL until the first frame
   lands. The same frame backs driver capture (see the automation bullet).
-- Split-process mode is a **thread today**, not a real process. The wire
-  format is already process-safe. The real split is an **integration task,
-  not a build task**: Servo ships a default-on `multiprocess` cargo feature
-  with its own content-process machinery (`ipc-channel` handshake, `gaol`
-  sandbox profiles), so per ADR-0001 we enable and wire that rather than
-  hand-rolling a parallel split. Note the cargo feature alone is not enough:
-  Servo's runtime preference (`opts.multiprocess`) defaults to `false` and our
-  adapter never sets it, so content runs in-process today. Where Servo cannot
-  contain (Windows, Android, iOS, ARM/RISC-V, and every aarch64 target) it
-  spawns content unsandboxed — mirror that honestly, never imply parity.
+- Split-process mode is wired through **Servo's own multiprocess machinery**,
+  not hand-rolled (ADR-0001): with `--features servo`, `SpawnMode::Split`
+  sets Servo's runtime preference (`opts.multiprocess = true`), so Servo
+  re-execs this binary with `--content-process <token>` for each content
+  process. Both entry binaries dispatch that pair through
+  `browser_engine_servo::maybe_run_content_process` before any startup work;
+  the stub build has no content processes and reports a stray pair instead.
+  **Containment is a separate switch and is not wired yet**: `opts.sandbox`
+  stays false, so split content is crash-isolated but unsandboxed — reports
+  must keep saying uncontained (rule 5). Where Servo cannot contain
+  (Windows, Android, iOS, ARM/RISC-V, and every aarch64 target) it spawns
+  content unsandboxed even with `opts.sandbox` on — mirror that honestly,
+  never imply parity. `InProcess` keeps Servo single-process.
 - `sandbox.os_policy` is **declared but unenforced**: the session stays
   reported uncontained until the process split drives Servo's profiles. What
   exists now is honest availability reporting: `browser-platform` mirrors

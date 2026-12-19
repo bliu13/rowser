@@ -68,6 +68,18 @@ pub fn startup_report(shell: &Shell, tab: browser_protocol::ViewId) -> String {
 
 fn main() -> ExitCode {
   init_logging();
+
+  // Servo's content-process re-exec (ADR-0001): when the process split
+  // runs, Servo relaunches this binary with `--content-process <token>`
+  // for each content process. Handle it before anything else — a content
+  // process is not a browser session and must never reach UI, headless,
+  // or driver startup. The stub build reports "not handled" (Servo is
+  // not here to re-exec).
+  if browser_engine_servo::maybe_run_content_process(&std::env::args().collect::<Vec<_>>()) {
+    // Unreachable: handling the pair ends the process inside Servo.
+    return ExitCode::SUCCESS;
+  }
+
   log::info!("{BROWSER_NAME} starting");
 
   // `--webdriver-port <PORT>`: run Servo's WebDriver HTTP server for the

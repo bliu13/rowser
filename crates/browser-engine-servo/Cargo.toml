@@ -101,10 +101,11 @@ euclid = { version = "0.22", optional = true }
 # clipboard defaults a navigation-first adapter does not need; multiprocess
 # and the shaping/crypto backends come in via the `servo` feature above.
 #
-# The `multiprocess` cargo feature only compiles Servo's content-process
-# paths. The runtime topology is `opts.multiprocess` (default false, never
-# set by the adapter), so content runs in-process today (ADR-0001); wiring
-# the real split is an integration task (ADR-0001 decision 4).
+# The `multiprocess` cargo feature compiles Servo's content-process paths,
+# including the `run_content_process` entry the binaries dispatch to. The
+# runtime topology is `opts.multiprocess`, which the adapter sets from the
+# configured spawn mode: Split asks Servo for real content processes, the
+# stub build keeps everything on one thread (ADR-0001).
 servo = { version = "0.9", optional = true, default-features = false, features = [
   "multiprocess",
 ] }

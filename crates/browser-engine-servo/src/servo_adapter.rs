@@ -26,7 +26,7 @@
 //! never cross the protocol channel — only the name and size do.
 
 use super::webdriver;
-use super::{EVENT_QUEUE_CAPACITY, next_frame_seq, push_with_backpressure};
+use super::{EVENT_QUEUE_CAPACITY, SpawnMode, next_frame_seq, push_with_backpressure};
 use browser_protocol::{Command, DEFAULT_VIEW_HEIGHT, DEFAULT_VIEW_WIDTH, Event, LoadState, ViewId};
 use crossbeam_channel::{Receiver, Sender, select};
 use std::cell::RefCell;
@@ -260,7 +260,7 @@ fn map_load_status(status: LoadStatus) -> LoadState {
 /// blocks when idle, wakes instantly on either input, and never busy-spins.
 /// When `webdriver_port` is `Some`, the WebDriver server (ADR-0006) shares
 /// the waker, and its command channel is drained after every wake.
-pub fn run(to_shell: Sender<Event>, from_shell: Receiver<Command>, webdriver_port: Option<u16>) {
+pub fn run(to_shell: Sender<Event>, from_shell: Receiver<Command>, webdriver_port: Option<u16>, mode: SpawnMode) {
   install_crypto_provider();
 
   let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<()>();
@@ -273,6 +273,24 @@ pub fn run(to_shell: Sender<Event>, from_shell: Receiver<Command>, webdriver_por
   if let Some(dir) = profile_dir.as_ref() {
     opts.config_dir = Some(dir.path().to_path_buf());
   }
+  // Topology (ADR-0001): `Split` turns on Servo's own content-process
+  // machinery — the `multiprocess` cargo feature is already enabled in our
+  // dependency, so this is the runtime half of the switch, and web content
+  // runs in real child processes Servo spawns and supervises. `InProcess`
+  // keeps Servo single-process. Kernel containment is deliberately not
+  // enabled here: `opts.sandbox` stays false until enforcement lands
+  // (driving Servo's gaol profiles is where `sandbox.os_policy` stops being
+  // a declaration), so split content is crash-isolated but unsandboxed —
+  // reports keep saying exactly that.
+  opts.multiprocess = matches!(mode, SpawnMode::Split);
+  log::info!(
+    "engine topology: content {}",
+    if opts.multiprocess {
+      "runs in Servo content processes (unsandboxed until enforcement lands)"
+    } else {
+      "runs in-process (single-process Servo)"
+    }
+  );
   let servo = ServoBuilder::default()
     .opts(opts)
     .event_loop_waker(Box::new(waker))
@@ -341,6 +359,17 @@ pub fn run(to_shell: Sender<Event>, from_shell: Receiver<Command>, webdriver_por
     paint_views(&mut views, &delegate);
     flush_events(&to_shell, &queue);
   }
+}
+
+/// Run Servo's content-process loop with the IPC token from the re-exec
+/// pair (`--content-process <token>`; see [`super::maybe_run_content_process`]).
+///
+/// Servo owns everything past this call — handshake, options, sandbox,
+/// script loop — and does not hand control back. The wrapper exists so no
+/// Servo name crosses the module boundary (crate rule: this module owns
+/// everything Servo-specific).
+pub(crate) fn run_servo_content_process(token: String) {
+  servo::run_content_process(token);
 }
 
 /// Remove one view and everything it owns — its surface, its protocol-id

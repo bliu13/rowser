@@ -1,6 +1,7 @@
 # 1. Process model: single process now, split broker at the same boundary
 
-**Status:** accepted (split mode is a thread today)
+**Status:** accepted (split topology wired through Servo's multiprocess
+machinery; containment enforcement pending)
 
 ## Context
 
@@ -46,7 +47,10 @@ which settles how the real split gets built:
 2. Today's `SpawnMode::Split` is a **thread**, not a process. This is
     accepted explicitly: it exercises the contract and the broker wiring at
     zero OS risk, and the wire format is already process-safe (fixed-width
-    types, hostile-input validation).
+    types, hostile-input validation). *(Superseded for the Servo build —
+    Split now drives Servo's multiprocess runtime preference and content
+    runs in real child processes; see the revision history. The stub build
+    is still a thread.)*
 3. Real process split + kernel sandbox enforcement (seccomp/Landlock on
     Linux, Capsicum on FreeBSD, pledge/unveil on OpenBSD) lands behind the
     `process.model.split` and `sandbox.os_policy` feature flags.
@@ -92,6 +96,21 @@ store's crossing strategy.
 
 ## Revision history
 
+- **Process split wired (topology only)**: `SpawnMode::Split` now sets
+  Servo's runtime preference (`opts.multiprocess = true`) in builds with the
+  `servo` feature, so Servo spawns real content processes through its own
+  machinery — it re-execs `current_exe()` with `--content-process <token>`
+  (an `ipc-channel` one-shot handshake), and both entry binaries dispatch
+  that pair through `browser_engine_servo::maybe_run_content_process`
+  before any startup work. `opts.sandbox` deliberately stays false: kernel
+  containment is decision item 3, a separate switch, so split content is
+  crash-isolated but unsandboxed and reports keep saying exactly that.
+  The anticipated revisit of the adapter's `select!` multiplexing and the
+  frame store's crossing proved moot: Servo 0.9's embedder path (`webview.rs`)
+  has no multiprocess branches — paint and WebRender stay in the browser
+  process, so the frame store never crosses a boundary, and the embedder
+  event-loop waker is unchanged. `InProcess` keeps Servo single-process; the
+  stub build still runs both modes on threads.
 - **Containment matrix corrected**: the Context above originally claimed
   unsupported platforms "hard-exit rather than run unsandboxed content".
   Servo 0.9's source shows otherwise: `spawn_multiprocess` spawns content
