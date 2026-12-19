@@ -9,10 +9,11 @@
 //!
 //! - One file per ISA: `arch/x86_64.rs`, `arch/aarch64.rs`, `arch/riscv64.rs`.
 //!   Unlike `os/` (whose modules are gated by `target_os`), every ISA module
-//!   compiles on every host — each one's pin test runs wherever tests run —
-//!   and selection is a flat `cfg!(target_arch = ...)` chain in
-//!   [`engine_sandbox_supported`]: the unselected branches fold away at
-//!   compile time, so no constant is dead code on any target.
+//!   compiles on every host — each one's pin is a compile-time assertion in
+//!   its test module, enforced wherever the crate is tested — and selection
+//!   is a flat `cfg!(target_arch = ...)` chain in [`engine_sandbox_supported`]:
+//!   the unselected branches fold away at compile time, so no constant is
+//!   dead code on any target.
 //! - Contents are facts, not policy: cache-line size, atomic operation
 //!   widths, hardware feature detection (e.g. ARMv8 vs v9, RISC-V RVA22 vs
 //!   RVA23). Anything security- or behavior-related belongs in `os/` or in

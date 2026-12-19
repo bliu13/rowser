@@ -20,6 +20,12 @@ mod tests {
 
   #[test]
   fn aarch64_is_outside_the_engine_matrix() {
-    assert!(!ENGINE_SANDBOX_SUPPORTED);
+    // Compile-time pin rather than a runtime check: `assert!` on a constant
+    // folds to const-eval (clippy's `assertions_on_constants` fix), so
+    // flipping this constant without confronting the assertion breaks every
+    // test build — on every host, since this module compiles everywhere.
+    const {
+      assert!(!ENGINE_SANDBOX_SUPPORTED);
+    }
   }
 }
