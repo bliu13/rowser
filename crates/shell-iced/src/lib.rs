@@ -7,7 +7,7 @@
 pub mod theme;
 pub mod ui;
 
-use browser_config::{AUTOMATION_ENABLED_KEY, FeatureConfig, FeatureRow};
+use browser_config::{AUTOMATION_ENABLED_KEY, FeatureConfig, FeatureRow, ThemePreference};
 use browser_core::BrowserState;
 use browser_engine_servo::{SpawnMode, spawn, spawn_mode_for};
 use browser_protocol::{Command, DEFAULT_BOUNDS};
@@ -136,6 +136,13 @@ impl Shell {
   /// Settings-UI data: every declared feature with its effective value.
   pub fn feature_rows(&self) -> Vec<FeatureRow> {
     self.state.config().rows()
+  }
+
+  /// The user's colour-scheme preference from the session config, so the UI
+  /// maps it onto a palette ([`crate::theme::iced_theme`]) instead of
+  /// hardcoding one.
+  pub fn theme_preference(&self) -> ThemePreference {
+    self.state.config().theme()
   }
 
   /// Apply a user toggle. Returns `false` for an undeclared key.
@@ -633,6 +640,21 @@ mod tests {
     state.new_tab("https://known.example".into());
     let shell = Shell::with_channels(state, shell_tx, events_rx);
     (shell, command_rx)
+  }
+
+  /// The shell exposes the session's colour-scheme preference so the UI can
+  /// render it: a hardcoded palette would ignore whatever the config holds.
+  #[test]
+  fn theme_preference_follows_session_config() {
+    let (events_tx, events_rx) = crossbeam_channel::unbounded();
+    let (shell_tx, _command_rx) = crossbeam_channel::unbounded();
+    let mut state = BrowserState::default();
+    // A fresh config ships System; a restored session keeps its choice.
+    assert_eq!(state.config().theme(), ThemePreference::System);
+    state.config_mut().set_theme(ThemePreference::Light);
+    let shell = Shell::with_channels(state, shell_tx, events_rx);
+    assert_eq!(shell.theme_preference(), ThemePreference::Light);
+    drop(events_tx);
   }
 
   /// Valid events for a known tab update state.

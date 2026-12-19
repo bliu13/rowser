@@ -17,7 +17,7 @@
 
 use crate::Shell;
 use crate::theme::{spacing, typography, window};
-use browser_config::{BROWSER_NAME, FeatureConfig, FeatureRow, FeatureStatus, ThemePreference};
+use browser_config::{BROWSER_NAME, FeatureConfig, FeatureRow, FeatureStatus};
 use browser_protocol::{InputEvent, Permission, ViewId};
 use iced::advanced::layout;
 use iced::advanced::mouse;
@@ -169,7 +169,7 @@ impl App {
 pub fn run(webdriver_port: Option<u16>) -> iced::Result {
   iced::application(move || App::with_webdriver(webdriver_port), App::update, App::view)
     .title(BROWSER_NAME)
-    .theme(|_: &App| crate::theme::iced_theme(ThemePreference::System))
+    .theme(|app: &App| crate::theme::iced_theme(app.shell.theme_preference()))
     .window(iced::window::Settings {
       size: window::SIZE,
       min_size: Some(window::MIN_SIZE),
