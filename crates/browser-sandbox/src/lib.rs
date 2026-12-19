@@ -156,7 +156,8 @@ pub const LIMITS: Limits = Limits {
   max_shared_memory: 512 * 1024 * 1024,
   // 64 KiB: beyond any plausible per-row stride for a bounded surface.
   max_stride: 64 * 1024,
-  // 64 KiB: URLs and IME commits larger than this are treated as hostile.
+  // 64 KiB: content-supplied strings (URLs, IME commits, titles, media
+  // fields, frame names) larger than this are treated as hostile.
   max_string: 64 * 1024,
 };
 
@@ -205,7 +206,14 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
         return false;
       }
       match handle {
-        browser_protocol::FrameHandle::SharedMemory { size, .. } => {
+        browser_protocol::FrameHandle::SharedMemory { name, size } => {
+          // The name is content-supplied text like URLs and IME commits. The
+          // shell only uses it as a map key, but the ceiling still stops a
+          // hostile content process from growing broker memory with long keys.
+          if (name.len() as u64) > limits.max_string {
+            log::warn!("dropped FrameReady for view {id} with an oversized frame name");
+            return false;
+          }
           if *size > limits.max_shared_memory {
             log::warn!("dropped oversized frame handle ({size} bytes) for view {id}");
             return false;
@@ -317,6 +325,23 @@ mod tests {
       },
     };
     assert!(!validate_event(&ev, |_| true));
+  }
+
+  /// Frame names ride the same content-supplied string ceiling as URLs and IME
+  /// text, even though the shell only uses them as map keys.
+  #[test]
+  fn frame_name_is_bounded() {
+    let ev = |name: String| Event::FrameReady {
+      id: 1,
+      handle: FrameHandle::SharedMemory { name, size: 4 },
+    };
+    assert!(validate_event(&ev("frame-1".into()), |_| true));
+    assert!(!validate_event(
+      &ev("n".repeat((LIMITS.max_string + 1) as usize)),
+      |_| true
+    ));
+    // Unknown view is rejected regardless of an otherwise valid handle.
+    assert!(!validate_event(&ev("frame-1".into()), |_| false));
   }
 
   #[test]
