@@ -152,9 +152,14 @@ impl BrowserState {
     if !self.config.is_enabled(BROKERED_PERMISSIONS_KEY) {
       // Unbrokered: record the grant so callers still observe it, but
       // flag the degraded posture. Log it: a silent downgrade of a
-      // security boundary must be visible in diagnostics.
+      // security boundary must be visible in diagnostics. Dedupe like the
+      // brokered path below: a repeated request must not accumulate
+      // duplicate grants.
       log::warn!("granting {permission:?} to tab {id} without brokering (permissions.brokered is off)");
-      self.permissions.entry(id).or_default().push(permission);
+      let grants = self.permissions.entry(id).or_default();
+      if !grants.contains(&permission) {
+        grants.push(permission);
+      }
       return true;
     }
     let grants = self.permissions.entry(id).or_default();
@@ -173,6 +178,15 @@ impl BrowserState {
     self.permissions.get(&id).is_some_and(|g| g.contains(permission))
   }
 
+  /// The grants a tab holds, in arrival order. Shells and diagnostics read
+  /// this; only the broker writes it.
+  pub fn held_permissions(&self, id: ViewId) -> impl Iterator<Item = &Permission> {
+    match self.permissions.get(&id) {
+      Some(grants) => grants.iter(),
+      None => [].iter(),
+    }
+  }
+
   /// Content has requested a permission. Brokered sessions record the
   /// request as pending until the user decides (ADR-0006: neither content
   /// nor a driver ever grants itself); unbrokered sessions — the declared
@@ -186,8 +200,13 @@ impl BrowserState {
       return false;
     }
     if !self.config.is_enabled(BROKERED_PERMISSIONS_KEY) {
+      // Dedupe like the brokered path below: a repeated request must not
+      // accumulate duplicate grants.
       log::warn!("granting {permission:?} to tab {id} without brokering (permissions.brokered is off)");
-      self.permissions.entry(id).or_default().push(permission);
+      let grants = self.permissions.entry(id).or_default();
+      if !grants.contains(&permission) {
+        grants.push(permission);
+      }
       return true;
     }
     if self
@@ -408,6 +427,24 @@ mod tests {
     assert!(state.request_permission(a, Permission::Camera));
     assert!(state.has_permission(a, &Permission::Camera));
     assert_eq!(state.pending_permissions(a).count(), 0);
+  }
+
+  /// The unbrokered shortcuts must dedupe like the brokered paths (held-
+  /// grant skip, pending check): a page spamming the same request must not
+  /// accumulate duplicate grants.
+  #[test]
+  fn repeated_unbrokered_requests_do_not_duplicate_grants() {
+    let mut state = BrowserState::default();
+    let a = state.new_tab("https://a.example".into());
+    state.config_mut().set(BROKERED_PERMISSIONS_KEY, false);
+    assert!(state.request_permission(a, Permission::Camera));
+    assert!(state.request_permission(a, Permission::Camera));
+    assert!(state.grant_permission(a, Permission::Microphone));
+    assert!(state.grant_permission(a, Permission::Microphone));
+    assert_eq!(
+      state.held_permissions(a).copied().collect::<Vec<_>>(),
+      vec![Permission::Camera, Permission::Microphone]
+    );
   }
 
   #[test]
