@@ -19,3 +19,4 @@ Numbered sequentially; statuses are `proposed`, `accepted`, or
 | [0007](0007-cicd-repo-hygiene.md)  | CI/CD & repo hygiene: MegaLinter on PRs, labeler, Dependabot, E2E tooling | accepted            |
 | [0008](0008-release-model.md)      | Release model: tag-triggered, GitHub Releases only, MSRV 1.88             | accepted            |
 | [0009](0009-ui-design-tokens.md)   | UI design language: internal design tokens, Fluent-inspired reference     | accepted            |
+| [0010](0010-gpu-posture.md)        | GPU rendering posture: CPU path until measurement says otherwise          | accepted            |
