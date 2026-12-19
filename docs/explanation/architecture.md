@@ -43,6 +43,7 @@ graph TB
     subgraph worker["Engine worker (thread; Servo split adds content processes)"]
         engine["browser-engine-servo (stub; real Servo behind the servo feature)"]
     end
+    content["Servo content process (re-exec'd child, Split mode + servo feature only; kernel-confined where the platform supports it)"]
     proto["browser-protocol"]
     platform["browser-platform"]
     frames["browser-frames (process-wide frame store)"]
@@ -62,6 +63,7 @@ graph TB
     engine --> proto
     engine --> config
     engine --> frames
+    engine -.->|"Servo's own IPC; content never crosses the broker seam"| content
     shell -.->|"typed channels"| proto
     cli -.->|"typed channels"| proto
     proto -.->|"typed channels"| engine
