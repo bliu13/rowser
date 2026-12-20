@@ -3,9 +3,11 @@
 //!
 //! These share the `Platform` interface but differ in what the kernel offers:
 //!
-//! - **Linux** — seccomp-bpf, namespaces, Landlock (driven: reported via
-//!   `SeccompNamespaces`).
-//! - **FreeBSD** — Capsicum (`cap_enter(2)` / `cap_rights_limit(3)`) places a
+//! - **Linux** — seccomp-bpf + namespaces (driven: reported via
+//!   `SeccompNamespaces`). Landlock is a forward-declared primitive only;
+//!   the engine axis mirrors Servo's gaol-backed kernel sandbox on x86-64
+//!   Linux — aarch64 Linux is excluded by the ISA axis.
+//! - **FreeBSD** — Capsicum (`cap_enter(2)` / `cap_rights_limit(2)`) places a
 //!   process into capability mode, restricting it to explicitly granted
 //!   descriptors; jails add a second, external layer. Not yet driven.
 //! - **OpenBSD** — pledge(2) is an irreversible syscall-class allowlist
@@ -35,6 +37,12 @@ use crate::{DeploymentEnvironment, MacPolicy, Packaging, Platform, ProcessSpawnS
 pub struct UnixPlatform {
   os: &'static str,
   sandbox: Option<SandboxPrimitive>,
+  engine_sandbox: Option<SandboxPrimitive>,
+  /// Whether the engine containment chain named by `engine_sandbox` can be
+  /// safely activated on this OS (see `Platform::engine_sandbox_activatable`).
+  /// Distinct from availability: the primitive may exist while activating it
+  /// here is known to break content processes.
+  engine_activatable: bool,
   spawn: ProcessSpawnSupport,
 }
 
@@ -42,9 +50,21 @@ impl UnixPlatform {
   pub fn linux() -> Self {
     Self {
       os: "linux",
-      // seccomp-bpf + namespaces are the established containment stack;
-      // Landlock is additive and detected separately at runtime.
+      // seccomp-bpf + namespaces are the established containment stack.
+      // Landlock is additive to them but forward-declared only — no code
+      // detects or drives it (see `SandboxPrimitive::Landlock`).
       sandbox: Some(SandboxPrimitive::SeccompNamespaces),
+      // Servo's content-process machinery drives the same stack via its
+      // gaol profiles on x86-64 Linux; the ISA axis answers "no" for
+      // aarch64 and RISC-V Linux, so neither gets engine containment.
+      engine_sandbox: Some(SandboxPrimitive::SeccompNamespaces),
+      // ...but activating that chain here is known to break content, so
+      // availability stands while activation is declined (ADR-0001,
+      // revision history): the gaol fork chain wedges its intermediate when
+      // spawned from a GL-active multithreaded parent, and the content
+      // seccomp profile omits `prlimit64` (x86_64 syscall 302), so content
+      // is SIGSYS-killed by its own filter after the IPC handshake.
+      engine_activatable: false,
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
         confine_at_spawn: true,
@@ -60,31 +80,13 @@ impl UnixPlatform {
   /// rather than claiming to provide them.
   #[cfg(target_os = "linux")]
   fn linux_deployment(&self) -> DeploymentEnvironment {
-    let mut env = DeploymentEnvironment::unknown();
-
-    // MAC: check the securityfs labels. SELinux and AppArmor can both be
-    // compiled in; we report the one actually enforcing this process.
-    if Path::new("/sys/fs/selinux/enforce").exists() {
-      env.mac = Some(MacPolicy::Selinux);
-    } else if Path::new("/sys/kernel/security/apparmor/profiles").exists()
-      || Path::new("/sys/module/apparmor/parameters/enabled").exists()
-    {
-      env.mac = Some(MacPolicy::Apparmor);
-    }
-
-    // Packaging: marker files/dirs the runtimes place in the container.
-    if Path::new("/.flatpak-info").exists() || Path::new("/app/bin").exists() {
-      env.packaging = Some(Packaging::Flatpak);
-    } else if Path::new("/run/snapd").exists() || Path::new("/snap").exists() {
-      env.packaging = Some(Packaging::Snap);
-    } else if is_appimage() {
-      env.packaging = Some(Packaging::AppImage);
-    } else if container_marker_present() {
-      env.packaging = Some(Packaging::Container);
-      env.containerized = true;
-    }
-
-    env
+    deployment_from_markers(
+      |path| Path::new(path).exists(),
+      // AppImage detection: the runtime mounts the payload and sets
+      // `APPIMAGE` in the environment of the launched process.
+      std::env::var_os("APPIMAGE").is_some(),
+      || std::fs::read_to_string("/proc/self/cgroup").ok(),
+    )
   }
 
   pub fn freebsd() -> Self {
@@ -93,6 +95,11 @@ impl UnixPlatform {
       // TODO: drive Capsicum (cap_enter + cap_rights_limit) or a jail.
       // Not yet enforced, so we report no sandbox rather than overstate.
       sandbox: None,
+      // gaol's FreeBSD backend cannot enforce Servo's profile (no rights
+      // transfer at spawn; Servo's file-access operations are all
+      // unsupported there), so there is no containment to mirror.
+      engine_sandbox: None,
+      engine_activatable: false, // nothing to activate
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
         confine_at_spawn: false,
@@ -106,6 +113,10 @@ impl UnixPlatform {
       // TODO: no pledge(2) on NetBSD (OpenBSD-originated). rlimits and
       // systrace are the available tools; not yet driven.
       sandbox: None,
+      // gaol ships no backend for this OS, so Servo's machinery has
+      // nothing to drive here — no containment to mirror.
+      engine_sandbox: None,
+      engine_activatable: false, // nothing to activate
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
         confine_at_spawn: false,
@@ -122,6 +133,10 @@ impl UnixPlatform {
       // This constructor is untested on a real OpenBSD target: rustup
       // does not distribute the std on stable.
       sandbox: None,
+      // gaol ships no backend for this OS, so Servo's machinery has
+      // nothing to drive here — no containment to mirror.
+      engine_sandbox: None,
+      engine_activatable: false, // nothing to activate
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: true,
         confine_at_spawn: false,
@@ -135,6 +150,11 @@ impl UnixPlatform {
       // Redox containment is capability-based at the kernel level; the
       // driving code is not written yet.
       sandbox: None,
+      // gaol ships no backend for Redox either, and its kernel capability
+      // model differs from Unix entirely — any containment here would need
+      // its own design pass before any work.
+      engine_sandbox: None,
+      engine_activatable: false, // nothing to activate
       spawn: ProcessSpawnSupport {
         reduced_privilege_spawn: false,
         confine_at_spawn: false,
@@ -150,6 +170,14 @@ impl Platform for UnixPlatform {
 
   fn sandbox_primitive(&self) -> Option<SandboxPrimitive> {
     self.sandbox
+  }
+
+  fn engine_sandbox_primitive(&self) -> Option<SandboxPrimitive> {
+    self.engine_sandbox
+  }
+
+  fn engine_sandbox_activatable(&self) -> bool {
+    self.engine_activatable
   }
 
   fn process_spawn_support(&self) -> ProcessSpawnSupport {
@@ -171,22 +199,52 @@ impl Platform for UnixPlatform {
   }
 }
 
-/// AppImage detection: the runtime mounts the payload and sets
-/// `APPIMAGE` in the environment of the launched process.
+/// Deployment environment derived from a marker oracle instead of the host
+/// filesystem, so every branch is testable without depending on the machine
+/// the tests run on. `exists` answers path presence; `appimage` reports the
+/// `APPIMAGE` environment variable; `read_cgroup` supplies this process's
+/// cgroup content, consulted only when no packaging marker matched.
 #[cfg(target_os = "linux")]
-fn is_appimage() -> bool {
-  std::env::var_os("APPIMAGE").is_some()
+fn deployment_from_markers(
+  exists: impl Fn(&str) -> bool,
+  appimage: bool,
+  read_cgroup: impl Fn() -> Option<String>,
+) -> DeploymentEnvironment {
+  let mut env = DeploymentEnvironment::unknown();
+
+  // MAC: probe the securityfs/kernel markers for which MAC subsystem is
+  // active on this system. SELinux and AppArmor can both be compiled in;
+  // a present marker reports that policy — system-level presence, not a
+  // per-process confinement check (DeploymentEnvironment documents the
+  // best-effort caveat).
+  if exists("/sys/fs/selinux/enforce") {
+    env.mac = Some(MacPolicy::Selinux);
+  } else if exists("/sys/kernel/security/apparmor/profiles") || exists("/sys/module/apparmor/parameters/enabled") {
+    env.mac = Some(MacPolicy::Apparmor);
+  }
+
+  // Packaging: marker files/dirs the runtimes place in the container.
+  if exists("/.flatpak-info") || exists("/app/bin") {
+    env.packaging = Some(Packaging::Flatpak);
+  } else if exists("/run/snapd") || exists("/snap") {
+    env.packaging = Some(Packaging::Snap);
+  } else if appimage {
+    env.packaging = Some(Packaging::AppImage);
+  } else if container_runtime_detected(&exists, read_cgroup) {
+    env.packaging = Some(Packaging::Container);
+    env.containerized = true;
+  }
+
+  env
 }
 
-/// Container detection via the standard markers: `/run/.containerenv`
-/// (Podman), `/.dockerenv` (Docker), or a cgroup mentioning a runtime.
+/// Container-runtime detection: the marker files Podman and Docker place,
+/// or this process's cgroup naming a runtime.
 #[cfg(target_os = "linux")]
-fn container_marker_present() -> bool {
-  if Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists() {
-    return true;
-  }
-  // Fallback: read our own cgroup for a runtime identifier.
-  std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|cgroup| cgroup_indicates_container(&cgroup))
+fn container_runtime_detected(exists: &impl Fn(&str) -> bool, read_cgroup: impl Fn() -> Option<String>) -> bool {
+  exists("/run/.containerenv")
+    || exists("/.dockerenv")
+    || read_cgroup().is_some_and(|cg| cgroup_indicates_container(&cg))
 }
 
 /// Pure parsing half of container detection, so the identifier matching can
@@ -197,85 +255,5 @@ fn cgroup_indicates_container(cgroup: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn linux_reports_seccomp_and_confinement() {
-    let p = UnixPlatform::linux();
-    assert_eq!(p.name(), "linux");
-    assert_eq!(p.sandbox_primitive(), Some(SandboxPrimitive::SeccompNamespaces));
-    assert!(p.process_spawn_support().confine_at_spawn);
-  }
-
-  /// FreeBSD must not claim a sandbox it cannot yet enforce.
-  #[test]
-  fn freebsd_reports_no_sandbox_yet() {
-    let p = UnixPlatform::freebsd();
-    assert_eq!(p.name(), "freebsd");
-    assert_eq!(p.sandbox_primitive(), None);
-    assert!(p.process_spawn_support().reduced_privilege_spawn);
-    assert!(!p.process_spawn_support().confine_at_spawn);
-  }
-
-  /// NetBSD and OpenBSD report truthful names and no sandbox yet. The
-  /// OpenBSD arm is exercised in unit tests on the host; the compiled
-  /// OpenBSD target itself is never verified.
-  #[test]
-  fn bsd_variants_report_their_own_names() {
-    for (p, name) in [(UnixPlatform::netbsd(), "netbsd"), (UnixPlatform::openbsd(), "openbsd")] {
-      assert_eq!(p.name(), name);
-      assert_eq!(p.sandbox_primitive(), None);
-      assert!(p.process_spawn_support().reduced_privilege_spawn);
-      assert!(!p.process_spawn_support().confine_at_spawn);
-    }
-  }
-
-  #[test]
-  fn redox_reports_minimal_support() {
-    let p = UnixPlatform::redox();
-    assert_eq!(p.name(), "redox");
-    assert_eq!(p.sandbox_primitive(), None);
-    assert!(!p.process_spawn_support().reduced_privilege_spawn);
-  }
-
-  /// The deployment probe must never panic and must report something
-  /// coherent: either nothing detected, or at least one marker.
-  #[test]
-  fn deployment_environment_is_coherent() {
-    let env = UnixPlatform::linux().deployment_environment();
-    // Coherence: containerized implies a packaging marker.
-    assert!(!env.containerized || env.packaging.is_some());
-    // MAC and packaging are independent axes; at most one MAC policy.
-    // (Type system already enforces Option<MacPolicy>; pin the shape.)
-    let _ = env.mac;
-  }
-
-  /// Non-Linux Unix members must report nothing detected rather than
-  /// guess at Linux markers.
-  #[test]
-  fn non_linux_unix_reports_unknown_deployment() {
-    #[cfg(not(target_os = "linux"))]
-    {
-      let env = UnixPlatform::freebsd().deployment_environment();
-      assert!(env.is_unknown());
-    }
-    #[cfg(target_os = "linux")]
-    {
-      // On Linux the probe runs against real markers; coherence is
-      // checked by deployment_environment_is_coherent instead.
-      let _ = UnixPlatform::freebsd;
-    }
-  }
-
-  /// Pure cgroup matching: known runtimes match, ordinary cgroups do not.
-  #[cfg(target_os = "linux")]
-  #[test]
-  fn cgroup_matching_covers_known_runtimes() {
-    assert!(cgroup_indicates_container("0::/docker/abc123\n0::/podman/def456"));
-    assert!(cgroup_indicates_container("12:pids:/kubepods/besteffort/pod1234"));
-    assert!(cgroup_indicates_container("0::/libpod-abc"));
-    assert!(!cgroup_indicates_container("0::/user.slice/user-1000.slice"));
-    assert!(!cgroup_indicates_container(""));
-  }
-}
+#[path = "../tests/os/unix.rs"]
+mod tests;

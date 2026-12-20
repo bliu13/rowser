@@ -24,7 +24,7 @@ crossbeam-channel = { workspace = true }
 
 # UI toolkit for the shell frontend. Elm-inspired, pure-functional: the
 # shell owns a `Shell` (broker state) and iced renders/messages around it.
-# MSRV 1.88 — this is why the workspace floor moved off 1.85 (ADR-0008).
+# MSRV 1.88 — the dependency that sets the workspace floor (ADR-0008).
 # Default features off: wgpu (GPU renderer) and web-colors (web target) are
 # not needed; tiny-skia is the software renderer. wayland is the primary
 # Linux backend; x11 is kept for XWayland compat only. smol is the executor:

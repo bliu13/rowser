@@ -22,7 +22,10 @@ for the index (Diátaxis map + ADR list). Architecture rationale lives in
     fixed-width types. `browser-protocol/tests/wire_format.rs` pins this.
 5. **Never claim a security capability that is not enforced.** Platform
     modules report `None` until truly driven; the system fails closed.
-6. **No git commits or branches** unless the user explicitly asks.
+6. **No git commits or branches** unless the user explicitly asks. When
+    work is committed, it lands on a feature branch (e.g. `feat/...`) and
+    reaches `main` only through a merged pull request — never directly on
+    `main`, even with push bypass.
 7. **The user runs every build and verification command.** Never invoke
     `cargo build/check/test/clippy/fmt/run` or `scripts/*.sh`; hand over
     the exact commands instead and mark work unverified until their run
@@ -43,12 +46,13 @@ crates/
   browser-platform/         # os/<name>.rs + arch/ behind the Platform trait
   browser-core/             # tabs, permission broker
   browser-sandbox/          # hostile-input validation, status reporting
-  browser-frames/           # process-wide render-frame store (dependency-free leaf)
+  browser-frames/           # process-wide render-frame store (leaf: no internal deps; log facade + bytes)
   browser-engine-servo/     # Servo adapter: stub (default) + real engine behind the `servo` feature (src/servo_adapter.rs, src/webdriver.rs; all FFI lives here)
   shell-iced/               # presentation only; validates inbound events; design tokens in src/theme.rs
+  shell-cli/                # headless console REPL shell; second shell over the same broker seam
   browser-entry/            # thin binary entry point
 docs/                       # Diátaxis + C4 mermaid
-LICENSE                     # MPL-2.0 (same as Servo)
+LICENSE                     # MPL-2.0 (the license Servo uses)
 ```
 
 Trust flows inward: shell → protocol → engine. Content is hostile on the way
@@ -60,7 +64,7 @@ back; every inbound event passes `browser-sandbox` validation.
   Call the `Platform` trait. OS code lives in `browser-platform/src/os/`,
   ISA code in `src/arch/`. The two axes never mix in one cfg predicate.
 - **Features are runtime toggles**, declared once in
-  `browser_config::FEATURES` (key/label/description/tier/default).
+  `browser_config::FEATURES` (key/label/description/tier/status/default).
   Enforcement reads `is_enabled(key)`; the UI renders `rows()`. Cargo
   features are for optional dependencies only.
 - **The display name is declared once**, in `browser_config::BROWSER_NAME`.
@@ -72,14 +76,53 @@ back; every inbound event passes `browser-sandbox` validation.
   dependency-related files change.
 - **License: MPL-2.0**, matching Servo. All crate manifests carry
   `license = "MPL-2.0"`; the full text is in `LICENSE`.
-- **New public behavior needs tests**, including edge cases and both
-  branches of any toggle.
-- **Documentation**: keep `docs/` accurate and current. Use Diátaxis
-  (tutorial / how-to / reference / explanation + ADRs). Diagrams are C4
-  mermaid, updated in the same change as the code they describe. No
-  ASCII/box-drawing diagrams — Mermaid only. Describe
-  the current state of the system; no speculative or aspirational content
-  dressed up as fact.
+- **Coverage is complete and non-overlapping.** Every testable behavior
+  in the codebase has a test — edge cases, error paths, and both branches
+  of every toggle — and any change to public behavior adds its tests in
+  the same change. Each test asserts one distinct contract; when two
+  tests would cover the same behavior, consolidate them instead of
+  letting coverage overlap. Code gated behind another platform's `cfg`
+  cannot run on the dev host: pin it at its closest testable seam rather
+  than faking coverage there.
+- **Tests live outside the source files they test.** Crate-root unit
+  tests go in `src/tests.rs`, declared as `#[cfg(test)] mod tests;`.
+  Unit tests for a module live under the crate's `src/tests/` directory,
+  mirroring the module layout: `src/foo.rs` → `src/tests/foo.rs`,
+  `src/os/darwin.rs` → `src/tests/os/darwin.rs`. The single file and
+  directory coexist by design — one location per level of `src` — so do
+  not merge them or move tests between locations. The tested module wires
+  its tests with `#[cfg(test)]` and a `#[path]` attribute pointing at
+  that file (e.g. `#[path = "../tests/foo.rs"] mod tests;`), so the test
+  module stays a child of the code it tests — private items remain
+  reachable through `use super::*`, and any `cfg` gating on the parent
+  applies to its tests too. A binary root beside a `lib.rs` in the same
+  package wires its tests from `src/tests/bin.rs` under the module name
+  `bin_tests`, because both roots share the `src/` namespace.
+  Cross-crate smoke tests over the public API live in the crate's
+  top-level `tests/` directory.
+- **Proofs live beside the code they pin, under the same grammar.**
+  Crate-level specs go in `src/proofs.rs`; per-module specs mirror the
+  module layout as `src/proofs/<module>.rs`. Declare with
+  `#[cfg(verus_only)] #[rustfmt::skip] mod proofs;` — `verus_only` is set
+  by `cargo verus verify`, never by an ordinary build, test, or release.
+  Keep the spec-library dependency optional behind a crate feature so no
+  ordinary build ever compiles it. See ADR-0013 and
+  `docs/how-to/run-formal-proofs.md`.
+- **Comments and documentation meet one bar**: accurate against the code
+  they describe; consolidated, so every fact has one home and other
+  places cross-reference it instead of repeating it; written to flow as
+  prose. No session garbage — no dates, version counts, change or
+  conversation references, or anything else ephemeral — and nothing
+  speculative dressed up as fact. The one exception: as-of dates inside
+  observation records such as the [engine-gaps
+  ledger](docs/reference/engine-gaps.md), where the verification date is
+  itself part of the recorded fact (the ledger's lifecycle rules require
+  it). Comments explain intent, constraints, and trade-offs; they never
+  restate what the code already says.
+- **Documentation**: keep `docs/` current. Use Diátaxis (tutorial /
+  how-to / reference / explanation + ADRs). Diagrams are C4 mermaid,
+  updated in the same change as the code they describe. No
+  ASCII/box-drawing diagrams — Mermaid only.
 - **Logging**: library crates use the `log` facade only; the `rowser`
   binary installs the `env_logger` backend. Level comes from `ROWSER_LOG`
   (falling back to `RUST_LOG`), defaulting to warn+error so normal runs are
@@ -97,37 +140,72 @@ back; every inbound event passes `browser-sandbox` validation.
   engine on a dedicated worker thread, `select!`-multiplexed broker commands
   and event-loop waker, software rendering context). The `--servo-url <URL>`
   headless flag drives the real engine end-to-end (open one page, wait for
-  the load to settle, report, exit) when built with `--features servo`;
-  `--screenshot-out <PATH>` writes the last rendered frame as a PPM.
+  the load to settle — plus a bounded post-completion paint window so
+  `--screenshot-out` captures the loaded page's frame, not the pre-load
+  blank — then report and exit) when built with `--features servo`;
+  `--screenshot-out <PATH>` writes the last rendered frame as a PPM. Worker
+  shutdown is bounded everywhere (`join_worker_bounded` +
+  `TEARDOWN_DEADLINE`): a wedged engine is abandoned with a loud diagnostic
+  rather than hung on (ADR-0001 revision history).
 - **Frame export is wired**: the engine paints each view every pump
   iteration, publishes the RGBA pixels into the process-wide
   `browser-frames` store, and announces them with a `FrameReady` event
-  carrying only the store name (zero-copy rule); the iced shell pulls the
+  carrying only the store name and byte size (zero-copy rule); the iced shell pulls the
   frame and renders it in the viewport via `Handle::from_rgba` (no codec in
   the path). A loading placeholder shows the tab URL until the first frame
   lands. The same frame backs driver capture (see the automation bullet).
-- Split-process mode is a **thread today**, not a real process. The wire
-  format is already process-safe. The real split is an **integration task,
-  not a build task**: Servo ships a default-on `multiprocess` cargo feature
-  with its own content-process machinery (`ipc-channel` handshake, `gaol`
-  sandbox profiles), so per ADR-0001 we enable and wire that rather than
-  hand-rolling a parallel split. Note the cargo feature alone is not enough:
-  Servo's runtime preference (`opts.multiprocess`) defaults to `false` and our
-  adapter never sets it, so content runs in-process today. Servo hard-exits on
-  platforms it cannot contain (Windows, Android, iOS, ARM/RISC-V targets) —
-  mirror that honestly, never imply parity.
-- `sandbox.os_policy` is **declared but unenforced**. Platform modules
-  report `None` for containment; the broker surfaces an uncontained session.
-- `os/windows.rs` is **not written yet**. Unimplemented OSes select
-  `Unsupported` and fail closed.
+  Favicons ride the same seam: the engine normalizes an icon to RGBA, stores
+  it under `favicon-{id}`, and announces it with `FaviconChanged` (a `None`
+  handle clears); the tab strip renders it at a fixed small size.
+- Split-process mode is wired through **Servo's own multiprocess machinery**,
+  not hand-rolled (ADR-0001): with `--features servo`, `SpawnMode::Split`
+  sets Servo's runtime preference (`opts.multiprocess = true`), so Servo
+  re-execs this binary with `--content-process <token>` for each content
+  process. Both entry binaries dispatch that pair through
+  `browser_engine_servo::maybe_run_content_process` before any startup work;
+  the stub build has no content processes and reports a stray pair instead.
+  Containment is wired too, but as a separate gated switch (ADR-0001 item 3):
+  `browser_sandbox::content_confinement` ANDs the `sandbox.os_policy` toggle
+  with the mirrored availability matrix *and* the platform's chain-health
+  answer (`engine_sandbox_activatable`; chain health and the
+  `ROWSER_CONTENT_SANDBOX=1` override are detailed under the
+  `sandbox.os_policy` bullet below), the shell passes that decision into
+  `spawn()` (the engine crate cannot see the platform layer), and the
+  adapter applies it only where content really runs in its own process.
+  Fail-closed all three ways: intent without a primitive would panic Servo's
+  content process at activation outside its profile set; availability
+  without a healthy chain would kill content at activation; either without
+  intent would override the user's toggle.
+- `sandbox.os_policy` is **enforced where supported, reported everywhere**:
+  `browser-platform` mirrors Servo's content-process containment matrix over
+  two never-mixed axes (OS modules + ISA modules), combined fail-closed by
+  `engine_sandbox_support()` — gaol-backed seccomp+namespaces on x86-64
+  Linux, Seatbelt on x86-64 macOS, nothing elsewhere (Windows, BSDs, Redox,
+  RISC-V, and every aarch64 target including Apple Silicon). Availability is
+  not health: a separate per-OS fact (`engine_sandbox_activatable`) declines
+  activation on x86-64 Linux, whose gaol chain is known to kill content
+  (ADR-0001 revision history); `ROWSER_CONTENT_SANDBOX=1` forces it. The
+  headless posture report states availability, toggle intent, chain health,
+  topology, and engine ability as separate claims — it says *declined*,
+  never "toggle off", when the toggle is on; where Servo cannot contain it
+  spawns content unsandboxed even with `opts.sandbox` on — mirror that
+  honestly, never imply parity (rule 5).
+- `os/windows.rs` **exists**: it names the OS truthfully and reports no
+  containment on either axis — AppContainer is documented but undriven, and
+  Servo has no Windows content-process profile at all. `Unsupported` remains
+  the fallback for any OS rowser does not build for.
 - **Releases are tag-triggered** (ADR-0008): push `v*` → `release.yml`
   verifies tag↔version, runs `test-local.sh`, cross-builds five binaries
   (linux x86_64/aarch64 gnu, linux x86_64 musl, macOS aarch64, Windows
   x86_64) and attaches them to a GitHub Release. Portability targets beyond
   those stay compile-only in `ci.yml` — no runners exist to ship them.
 - **Logging is in place** (`log` facade + `env_logger`, `ROWSER_LOG`-gated);
-  media playback is **not implemented** — it is specified in
-  [`docs/explanation/architecture.md`](docs/explanation/architecture.md)
+  media playback is **opt-in and unverified**: Servo's crates.io release
+  compiles a dummy media backend unless asked otherwise, so the `media`
+  cargo feature on `browser-engine-servo` (implying `servo`, passed
+  through by `browser-entry`) switches it to Servo's GStreamer stack —
+  the build host then needs GStreamer >= 1.18 dev files. It is specified
+  in [`docs/explanation/architecture.md`](docs/explanation/architecture.md)
   as Servo's GStreamer stack with hardware-decode preference, delegated to
   the engine adapter.
 - OpenBSD has **source support but is never build-verified**: rustup does
@@ -161,6 +239,23 @@ back; every inbound event passes `browser-sandbox` validation.
   only, size-capped, so `file:`/`data:`/`javascript:`/`about:` can never
   reach the engine by accident (`Shell::open_tab` returns `None`,
   `Shell::navigate` returns `false`, no command on the wire).
+- A **second shell exists as a portability proof**: `crates/shell-cli` drives
+  the same engine/broker seam from a headless console REPL (no frames, no
+  iced). Its wiring deliberately duplicates `shell-iced`'s broker path
+  instead of sharing a base crate, so drift between the two frontends stays
+  visible. The binary installs no logging backend — `log` calls are quiet
+  no-ops and the REPL reports on stdout.
+- **Termination signals wind the session down; they don't kill it** (unix):
+  `rowser` watches SIGINT/SIGTERM in a watcher thread (`browser-entry`'s
+  `signals` module — `signal-hook`'s safe iterator, since the workspace
+  forbids `unsafe`). The first signal is recorded: every mode finishes its
+  bounded teardown and report (`--servo-url` says `load: interrupted`, the
+  windowed shell exits on the next poll) and leaves with the shell-convention
+  status (128 + signum); a second one forces an immediate exit. Content
+  processes keep the default disposition, so a terminal Ctrl-C reaps them at
+  once while the parent winds down on its own terms. The console REPL has no
+  watcher deliberately: it blocks on stdin reads a polled flag cannot wake,
+  and the default disposition is what shell tools do.
 
 ## Validation
 
@@ -176,10 +271,17 @@ The real Servo adapter is **off by default** so day-to-day builds and the
 cross-target matrix never pay for the Servo tree. To compile or test it:
 
 ```sh
-cargo build -p browser-engine-servo --features servo   # ~2100 crates; slow
+cargo build -p browser-engine-servo --features servo   # slow: Servo's dependency tree dominates
 cargo run -p browser-entry --features servo -- --servo-url https://example.com
 # add --screenshot-out /tmp/shot.ppm to write the last frame as a PPM
 # add --webdriver-port <PORT> to host Servo's WebDriver server for external drivers
+# use --features media instead of servo for Servo's GStreamer backend (it
+# implies servo; needs system GStreamer >= 1.18 dev files — playback is
+# otherwise a silent no-op via Servo's dummy backend)
+# the servo-gated end-to-end tests: the white-page gate (servo_url_smoke),
+# the fixture render checks (servo_render_fixtures), and the bounded
+# termination gate (signal_shutdown, unix-only)
+cargo test -p browser-entry --features servo
 ```
 
 Servo comes from crates.io; there is no local Servo tree to build. Build
@@ -201,18 +303,17 @@ ADR-0007). Rust linting is NOT duplicated there — clippy/fmt stay in the
 host-checks job. Dependabot (`.github/dependabot.yml`) handles dependency
 updates; PRs are labeled by path (`.github/labeler.yml`).
 
-Do **not** build Servo from source — the crates.io release is what this
-workspace consumes, and building it locally is a huge build that is not
-needed.
-
 ## Pitfalls already hit (do not repeat)
 
-- `browser-engine-servo` must not depend on `browser-sandbox` (unused-dep
-  warning; the shell validates inbound events, not the engine).
+- `browser-engine-servo`'s `browser-sandbox` dep is servo-gated on purpose:
+  its only consumer is the WebDriver seam's `LoadUrl` URL check. The engine
+  never imports sandbox to police broker-path commands (the shells validate
+  those). If an unused-dep warning shows up in a stub build, fix the gating
+  — do not remove the dependency.
 - `LoadState::Progress(f32)` ⇒ the enum is `PartialEq` but never `Eq`.
 - PGO: `-Cprofile-use` paths must be absolute; test binaries live under
   `target/pgo-instrumented/release/build/*/out/`.
 - `cargo build -p proc-macro2` on this virtual manifest trips a cargo
   resolver bug — pre-existing, unrelated to our code.
-- Cross-_linking_ binaries fails without cross-linkers; `check-targets.sh`
+- Cross-*linking* binaries fails without cross-linkers; `check-targets.sh`
   builds library crates only, by design.

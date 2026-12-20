@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<!-- Navigation-gate fixture: the script attempts a top-level navigation to
+    a scheme the engine's URL policy refuses (ftp). The adapter's
+    request_navigation gate must deny it; the page then stays put and its
+    load completes. If the gate stops denying (or disappears), the session
+    leaves this URL or dies on the unsupported scheme, and
+    servo_navigation_gate.rs fails.
+
+    The attempt is deferred past parsing on purpose: Servo 0.9's top-level
+    denial path never releases the pipeline from delaying-load-events mode
+    (it only does so for iframes), so an attempt made mid-parse would
+    swallow the document's own completion event and mask the very outcome
+    this fixture is meant to prove. Deferred, the load completes first and
+    the refusal lands inside the session's post-completion paint grace -
+    still observed by the harness, without the engine quirk in the way. -->
+<html>
+  <head>
+    <title>navigation refusal fixture</title>
+  </head>
+  <body>
+    <p>attempting a refused navigation</p>
+    <script>
+      setTimeout(function () {
+        location.href = "ftp://127.0.0.1/refused";
+      }, 300);
+    </script>
+  </body>
+</html>

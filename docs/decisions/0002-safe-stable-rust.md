@@ -11,7 +11,8 @@ mechanisms rather than hand-rolled memory safety.
 
 ## Decision
 
-1. **Stable toolchain only** (currently 1.100.1, edition 2024). No
+1. **Stable toolchain only** (edition 2024; the pinned version lives in
+    `rust-toolchain.toml` and is bumped deliberately). No
     `#![feature(...)]` gates anywhere in the workspace. PGO is done with
     stable-supported `-Cprofile-generate`/`-Cprofile-use`
     (`scripts/pgo-build.sh`), proving the optimization story does not

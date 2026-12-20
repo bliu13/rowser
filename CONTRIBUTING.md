@@ -29,20 +29,13 @@ cargo build --workspace
 ./scripts/test-local.sh cov    # adds coverage
 ```
 
-CI runs the full portability matrix (all targets, all OSes) plus
+CI runs the full portability matrix (all supported targets) plus
 `cargo-deny` supply-chain checks and MegaLinter for non-Rust files.
 
 ## Project Structure
 
 The crate layout and layering rules are documented in
-[`docs/reference/crates.md`](docs/reference/crates.md). The short version:
-
-- `browser-protocol` is the IPC contract; everything crossing a process
-  boundary lives here.
-- `browser-core` holds UI-agnostic state and policy.
-- `browser-platform` isolates all `cfg(target_os)`/`cfg(target_arch)` code
-  behind a trait.
-- Shell crates are presentation only; they never hold secrets or policy.
+[`docs/reference/crates.md`](docs/reference/crates.md).
 
 Decisions that are hard to reverse are recorded as ADRs in
 [`docs/decisions/`](docs/decisions/). If your change affects one of these
@@ -56,23 +49,19 @@ areas, read or update the relevant ADR:
 - Browser automation (ADR-0006)
 - CI/CD & repo hygiene (ADR-0007)
 - Release model (ADR-0008)
+- UI design tokens (ADR-0009)
+- GPU rendering posture (ADR-0010)
+- Verification strategy (ADR-0011)
+- Lifecycle state machines (ADR-0012)
+- Deductive verification with Verus (ADR-0013)
+- Extensions security model (ADR-0014)
 
 ## Ground Rules
 
-These are enforced mechanically or reviewed strictly:
-
-- **Stable Rust only.** No nightly, no `#![feature(...)]`.
-- **No `unsafe`.** Enforced via `unsafe_code = "forbid"` in workspace lints.
-- **Clippy must stay warning-free.** `cargo clippy --workspace --all-targets
-  -- -D warnings -D clippy::incompatible_msrv`.
-- **No `usize`/`isize` across a wire or in persisted data.** Fixed-width
-  types only (`u64`, `u32`).
-- **Generic code never contains inline `cfg(target_os)`/`cfg(target_arch)`** —
-  call the `Platform` trait instead.
-- **Never claim a security capability that isn't enforced.** Platform modules
-  report `None`/`Unsupported` until the mechanism is truly implemented.
-- **Docs describe current state only.** No speculative content dressed as
-  fact, no coverage percentages or version counts that go stale.
+The full rule set — stable Rust only, no `unsafe`, clippy warning-free,
+fixed-width wire types, truthful security claims — lives in
+[`AGENTS.md`](AGENTS.md) (**Hard rules**, **Conventions**). It governs every
+contribution, human or AI; reviewers enforce it the same way.
 
 ## Submitting Changes
 

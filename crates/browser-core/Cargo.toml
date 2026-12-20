@@ -12,6 +12,23 @@ browser-protocol = { workspace = true }
 browser-config = { workspace = true }
 # Facade only: the backend (env_logger) is installed by the binary.
 log = { workspace = true }
+# URL parsing for address-bar scheme inference. Version mirrors Servo's
+# workspace (2.5) so cargo unifies to one copy when the `servo` feature
+# is enabled; it is a pure parser with no engine coupling.
+url = "2.5"
+# Verification-only (ADR-0013): vstd is Verus's spec library. Optional so no
+# ordinary build ever compiles it; the `proofs` feature pulls it in for
+# `cargo verus verify`. The exact version pairs with the Verus release pinned
+# in .github/workflows/ci.yml — bump the two together.
+vstd = { version = "=0.0.0-2026-12-13-1030", optional = true }
+
+[features]
+# Verification-only (ADR-0013): enables src/proofs.rs, which compiles under
+# `cargo verus verify` and nowhere else.
+proofs = ["dep:vstd"]
+
+[package.metadata.verus]
+verify = true
 
 [lints]
 workspace = true

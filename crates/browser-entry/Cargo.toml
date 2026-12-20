@@ -17,6 +17,12 @@ path = "src/main.rs"
 # Servo adapter and enables `--servo-url`. Off by default so day-to-day
 # builds and the cross-target matrix never pay for the Servo build.
 servo = ["browser-engine-servo/servo"]
+# Pass-through for opt-in media playback; implies `servo` explicitly — the
+# cfg gates in this crate key off its own `servo` feature, so enabling only
+# browser-engine-servo/media would link the engine without them. The build
+# host needs GStreamer >= 1.18 dev files — see browser-engine-servo's
+# manifest.
+media = ["servo", "browser-engine-servo/media"]
 
 [dependencies]
 browser-protocol = { workspace = true }
@@ -32,10 +38,25 @@ shell-iced = { workspace = true }
 # library crates stay facade-only (`log` macros, no backend).
 log = { workspace = true }
 env_logger = { workspace = true }
-# The headless `--servo-url` path waits on engine events with a deadline;
-# the smoke test constructs shells over the same channel type (ADR-0005).
-# Dev + lib: deps are available to tests too, so one entry covers both.
+# The headless `--servo-url` path waits on engine events with a deadline
+# (`recv_timeout`) instead of blocking (ADR-0005). Also used by the test
+# support module to bound the wait for a session's output pipes.
 crossbeam-channel = { workspace = true }
+
+# Termination-signal handling for session processes (see `src/signals.rs`):
+# a watcher thread records SIGINT/SIGTERM so the session winds down through
+# its bounded teardown instead of being killed mid-flight. Unix-only, and
+# behind `signal-hook`'s safe iterator because the workspace forbids
+# `unsafe` — raw libc sigaction plumbing is not an option.
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+
+# Test-only process control for the integration suite. The harness spawns
+# the real binary, which re-execs Servo content children; `nix`'s safe
+# `killpg` tears the whole process group down (watchdog timeout, test end,
+# or a termination signal aimed at the test process).
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal"] }
 
 [lints]
 workspace = true

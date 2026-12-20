@@ -9,12 +9,13 @@
 #   ./scripts/pgo-build.sh clean    # discard any previous profile first
 #
 #   PGO_WORKLOAD=/path/to/binary    # train on this instead of the tests
+#   PGO_PROFILE_DIR=/path           # where the profile lives (default: target/pgo)
 #
-# Why train on tests: the workspace is currently a stub (no real Servo rendering
-# yet), so the test suite is the only workload available. Once the engine
-# adapter renders real pages, point PGO_WORKLOAD at a representative browsing
-# session — a profile is only as good as the workload that produced it, and a
-# test-suite profile will not tune real rendering well.
+# Why train on tests: the default workspace build runs the stub engine, so
+# the test suite is the workload available for it. The `servo`-feature build
+# renders real pages; when tuning that binary, point PGO_WORKLOAD at a
+# representative browsing session — a profile is only as good as the workload
+# that produced it, and a test-suite profile will not tune real rendering well.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -50,8 +51,18 @@ else
     cargo test --release --no-run --target-dir target/pgo-instrumented
   # `cargo test --no-run` places test executables under release/build/<crate>/
   # <hash>/out/, not deps/, so search the whole tree rather than assuming.
+  # Lib-test harnesses are named after the crate (hyphens become underscores);
+  # integration-test harnesses are named after their test file instead, which
+  # is why the file-based entries below are needed. browser-entry and the
+  # shell-cli bin are deliberately absent: bin-test harness naming was never
+  # verified against a real build, so guessing would risk a spurious warning
+  # or a wrong pattern. shell-cli's lib harness still covers src/lib.rs and
+  # src/repl.rs; browser-entry's unit tests stay unprofiled until someone
+  # confirms the harness name locally (`cargo test -p browser-entry --no-run`).
   for crate in browser-protocol browser-config browser-core \
-    browser-sandbox browser-engine-servo shell-iced; do
+    browser-sandbox browser-engine-servo shell-iced \
+    browser-platform browser-frames shell-cli \
+    wire_format headless_smoke console_smoke; do
     found=0
     while IFS= read -r bin; do
       found=1

@@ -11,6 +11,8 @@ Key reminders:
 
 - Servo comes from crates.io; never build it from source.
 - Validate locally with `./scripts/test-local.sh`; portability is CI's job
-  (`cargo test --workspace`, `cargo clippy --workspace --all-targets`).
+  (per-target library builds in `.github/workflows/ci.yml` plus
+  `cargo-deny`). `cargo test --workspace` and clippy run on the host arch
+  only.
 - License is MPL-2.0, matching Servo (see ADR-0004).
 - Do not commit or create branches unless explicitly asked.

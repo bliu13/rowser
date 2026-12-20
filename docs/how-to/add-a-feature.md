@@ -3,9 +3,12 @@
 1. **Declare once** in `crates/browser-config/src/lib.rs` (`FEATURES`):
     key, label, description, `tier`, `default`, `status`. Pick the tier
     honestly: `Safe` = cosmetic, `Caution` = may break sites, `Security` =
-    weakens a boundary (must default off). The key is a public API; also add
-    it to the `keys` module in the same file so enforcement code references a
-    constant instead of re-spelling the string.
+    touches a security boundary — capability-granting features must default
+    off; boundary-protecting ones (split process model, sandbox policy,
+    brokering) default on, and disabling them is a visible downgrade. The
+    key is a public API; also add it to the `keys` module in the same file
+    so enforcement code references a constant instead of re-spelling the
+    string.
 2. **Set `status` honestly.** `Enforced` only once step 3's code exists; a
     feature you have declared but not wired is `Planned`, and the settings
     UI, the startup report, and the docs then say so. The

@@ -17,9 +17,11 @@ echo "== tests (host) =="
 cargo test --workspace
 
 echo "== format (rustfmt must stay clean, matching CI) =="
-# No `--all`: it also formats dependencies outside the workspace. Plain
-# `cargo fmt` covers every workspace member regardless.
-cargo fmt -- --check
+# `--all` mirrors CI exactly and selects every workspace member explicitly;
+# this root is a virtual manifest, so there is no single current package to
+# default to. `cargo fmt` only ever formats workspace sources — external
+# dependencies are never touched by any flag.
+cargo fmt --all -- --check
 
 echo "== clippy (must stay warning-free, matching CI) =="
 cargo clippy --workspace --all-targets -- -D warnings -D clippy::incompatible_msrv

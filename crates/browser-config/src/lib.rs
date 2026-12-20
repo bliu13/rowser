@@ -1,10 +1,12 @@
 //! Typed feature configuration for rowser.
 //!
 //! Every switch the browser ships is declared once, in [`Feature`], with a
-//! default, a risk tier, and a user-visible description. Nothing else in the
-//! workspace invents its own boolean: code asks the [`FeatureConfig`] whether a
-//! feature is on, and the UI renders the same declaration list. This keeps the
-//! settings screen and the enforcement path from drifting apart.
+//! default, a risk tier, and a plain-language description. Today's surfaces
+//! render label, key, and status; the description is declared for help text
+//! no screen shows yet. Nothing else in the workspace invents its own
+//! boolean: code asks the [`FeatureConfig`] whether a feature is on, and the
+//! UI renders the same declaration list. This keeps the settings screen and
+//! the enforcement path from drifting apart.
 //!
 //! Runtime toggles, not `cfg` flags. A browser that wants an `about:config`-style
 //! page cannot use compile-time features for anything a user may toggle, so
@@ -24,7 +26,9 @@ pub enum RiskTier {
   Safe,
   /// May break individual sites or change web-visible behavior.
   Caution,
-  /// Weakens a security boundary. Off by default; UI should warn.
+  /// Touches a security boundary; UI should warn before flips. Granting
+  /// capability to external actors defaults off; protecting a boundary
+  /// defaults on, so turning it off is the visible downgrade.
   Security,
 }
 
@@ -37,7 +41,9 @@ pub struct Feature {
   pub key: &'static str,
   /// Human label for the settings UI.
   pub label: &'static str,
-  /// What the feature does, shown as help text.
+  /// What the feature does. Intended as help text, but no surface renders
+  /// descriptions yet: settings rows show label and state, the startup
+  /// report and REPL show label and key.
   pub description: &'static str,
   pub tier: RiskTier,
   /// Whether any code path actually honours the switch.
@@ -80,20 +86,35 @@ pub const FEATURES: &[Feature] = &[
   Feature {
     key: "process.model.split",
     label: "Separate content process",
-    description: "Run web content in a separate, reduced-privilege process \
-            instead of a thread. Stronger isolation; uses more memory.",
+    description: "Run web content out of the broker: a separate process \
+            with a real engine, or a worker thread in stub builds. Stronger \
+            isolation; uses more memory.",
     tier: RiskTier::Security,
     default: true,
-    status: FeatureStatus::Planned,
+    // Enforcement reads this key and drives the engine's topology (Servo's
+    // own content-process machinery); what a given build/platform delivers
+    // on top is reported separately (posture report, platform modules).
+    status: FeatureStatus::Enforced,
   },
   Feature {
     key: "sandbox.os_policy",
     label: "OS-level sandbox",
-    description: "Apply kernel sandbox policy (seccomp-bpf, namespaces, \
-            Landlock, Seatbelt, AppContainer) to content processes.",
+    description: "Ask the engine to kernel-sandbox its content processes, \
+            but only where it has a sandbox profile for this OS+arch AND \
+            that chain is healthy enough to activate (x86-64 macOS \
+            activates; x86-64 Linux declines by default because its gaol \
+            chain is known unhealthy, see ADR-0001; ROWSER_CONTENT_SANDBOX=1 \
+            forces it anyway; Apple Silicon is outside the engine's \
+            matrix); elsewhere content runs uncontained.",
     tier: RiskTier::Security,
     default: true,
-    status: FeatureStatus::Planned,
+    // Enforcement reads this key, gated on the mirrored availability
+    // matrix AND chain health (`content_confinement`): toggling changes
+    // what the engine is asked to do, and it only confines where a
+    // profile exists and its chain is activatable (x86-64 Linux declines
+    // by default, ADR-0001). Reports keep availability, intent, chain
+    // health, and enforcement distinct per platform.
+    status: FeatureStatus::Enforced,
   },
   Feature {
     key: "sandbox.strict_validation",
@@ -120,6 +141,17 @@ pub const FEATURES: &[Feature] = &[
     tier: RiskTier::Caution,
     default: true,
     status: FeatureStatus::Planned,
+  },
+  Feature {
+    key: "network.https_only",
+    label: "Require HTTPS",
+    description: "Address-bar inputs that are bare hosts load over https \
+            first. Off: a failed https load retries once over http; on: \
+            never. This governs address-bar inference only: a URL typed \
+            with an explicit scheme loads as typed.",
+    tier: RiskTier::Security,
+    default: false,
+    status: FeatureStatus::Enforced,
   },
   Feature {
     key: "render.zero_copy",
@@ -166,6 +198,8 @@ pub mod keys {
   pub const BROKERED_PERMISSIONS: &str = "permissions.brokered";
   /// HTTP/3.
   pub const HTTP3: &str = "network.http3";
+  /// Require HTTPS (address-bar scheme inference).
+  pub const HTTPS_ONLY: &str = "network.https_only";
   /// Zero-copy frame handoff.
   pub const ZERO_COPY: &str = "render.zero_copy";
   /// Experimental web platform features.
@@ -174,9 +208,18 @@ pub mod keys {
   pub const AUTOMATION: &str = "automation.enabled";
 }
 
-/// Machine key of the automation toggle (ADR-0006). Enforcement code and the
-/// settings UI reference this constant instead of re-spelling the key.
+/// Machine key of the automation toggle (ADR-0006). Enforcement code and
+/// the settings UI reference this constant instead of re-spelling the key.
 pub const AUTOMATION_ENABLED_KEY: &str = keys::AUTOMATION;
+
+/// Whether toggling `key` only takes effect on the next launch. Topology
+/// (`process.model.split`) and confinement (`sandbox.os_policy`) are decided
+/// when the engine worker is spawned, so a running session cannot honour a
+/// change to them mid-session. Every shell must surface that instead of
+/// implying an instant switch.
+pub fn takes_effect_at_launch(key: &str) -> bool {
+  key == keys::SPLIT_PROCESS || key == keys::OS_POLICY
+}
 
 /// The browser's display name: the single source of truth for every
 /// user-visible occurrence in code — window title, startup report, and
@@ -325,175 +368,4 @@ pub struct FeatureRow {
 // shipped code. The workspace-wide `expect_used` lint stays on for libs.
 #[cfg(test)]
 #[allow(clippy::expect_used)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn unknown_keys_never_enable_a_feature() {
-    let config = FeatureConfig::with_defaults();
-    assert!(!config.is_enabled("no.such.feature"));
-  }
-
-  #[test]
-  fn undeclared_key_cannot_be_set() {
-    let mut config = FeatureConfig::with_defaults();
-    assert!(!config.set("no.such.feature", true));
-    assert!(!config.is_customized());
-  }
-
-  #[test]
-  fn override_beats_default_and_reset_restores_it() {
-    let mut config = FeatureConfig::with_defaults();
-    // split is on by default; turning it off is a real customization.
-    assert!(config.is_enabled("process.model.split"));
-    assert!(config.set("process.model.split", false));
-    assert!(!config.is_enabled("process.model.split"));
-    assert!(config.is_customized());
-
-    config.reset();
-    assert!(config.is_enabled("process.model.split"));
-    assert!(!config.is_customized());
-  }
-
-  #[test]
-  fn experimental_features_are_off_by_default() {
-    let config = FeatureConfig::with_defaults();
-    assert!(!config.is_enabled("experimental.web_platform"));
-  }
-
-  /// Keys must be unique: a duplicate would make `by_key` ambiguous and let
-  /// the UI show two rows for one setting.
-  #[test]
-  fn feature_keys_are_unique() {
-    let mut seen: Vec<&str> = Vec::new();
-    for feature in FEATURES {
-      assert!(!seen.contains(&feature.key), "duplicate feature key: {}", feature.key);
-      seen.push(feature.key);
-    }
-  }
-
-  /// Every declared default must be reachable through the resolver.
-  #[test]
-  fn rows_report_defaults_and_effective_values() {
-    let mut config = FeatureConfig::with_defaults();
-    let rows = config.rows();
-    assert_eq!(rows.len(), FEATURES.len());
-    assert!(rows.iter().all(|r| r.is_default));
-    // Sorted ascending by tier, so Security rows come last.
-    assert_eq!(rows.last().map(|r| r.tier), Some(RiskTier::Security));
-
-    config.set("experimental.web_platform", true);
-    let rows = config.rows();
-    let row = rows
-      .iter()
-      .find(|r| r.key == "experimental.web_platform")
-      .expect("row present");
-    assert!(row.enabled);
-    assert!(!row.is_default);
-  }
-
-  #[test]
-  fn overrides_survive_serialization() {
-    let mut config = FeatureConfig::with_defaults();
-    config.set("network.http3", false);
-    let json = serde_json::to_string(&config).expect("serialize");
-    let back: FeatureConfig = serde_json::from_str(&json).expect("deserialize");
-    assert!(!back.is_enabled("network.http3"));
-  }
-
-  /// The colour-scheme preference defaults to `System` and round-trips
-  /// through set/get; `reset` returns it to the default.
-  #[test]
-  fn theme_preference_defaults_and_round_trips() {
-    let mut config = FeatureConfig::with_defaults();
-    assert_eq!(config.theme(), ThemePreference::System);
-
-    config.set_theme(ThemePreference::Light);
-    assert_eq!(config.theme(), ThemePreference::Light);
-
-    config.set_theme(ThemePreference::Dark);
-    assert_eq!(config.theme(), ThemePreference::Dark);
-
-    // Reset drops the preference back to the shipped default.
-    config.reset();
-    assert_eq!(config.theme(), ThemePreference::System);
-  }
-
-  /// The theme preference is part of the serialized config: a saved session
-  /// keeps the user's palette choice across restarts.
-  #[test]
-  fn theme_survives_serialization() {
-    let mut config = FeatureConfig::with_defaults();
-    config.set_theme(ThemePreference::Light);
-    let json = serde_json::to_string(&config).expect("serialize");
-    let back: FeatureConfig = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(back.theme(), ThemePreference::Light);
-  }
-
-  /// The `Planned` set must match what is actually on the roadmap. Pinned as
-  /// a list so shipping enforcement without flipping the feature's `status`
-  /// (or declaring a new no-op as `Enforced`) fails here instead of leaving
-  /// the UI and the startup report claiming a capability that is absent.
-  #[test]
-  fn planned_features_match_the_key_table() {
-    let planned: Vec<&str> = FEATURES
-      .iter()
-      .filter(|f| f.status == FeatureStatus::Planned)
-      .map(|f| f.key)
-      .collect();
-    assert_eq!(
-      planned,
-      vec![
-        keys::SPLIT_PROCESS,
-        keys::OS_POLICY,
-        keys::HTTP3,
-        keys::ZERO_COPY,
-        keys::WEB_PLATFORM,
-      ],
-      "roadmap items 2-4 plus the split; flip a feature's status as its \
-        enforcement lands"
-    );
-  }
-
-  /// A `Planned` row must still carry its resolved value, so the UI can show
-  /// "planned" without losing what the user set.
-  #[test]
-  fn planned_rows_report_status_and_value() {
-    let mut config = FeatureConfig::with_defaults();
-    let rows = config.rows();
-    let row = rows.iter().find(|r| r.key == keys::SPLIT_PROCESS).expect("row present");
-    assert_eq!(row.status, FeatureStatus::Planned);
-    assert!(row.enabled);
-
-    config.set(keys::SPLIT_PROCESS, false);
-    let rows = config.rows();
-    let row = rows.iter().find(|r| r.key == keys::SPLIT_PROCESS).expect("row present");
-    assert_eq!(row.status, FeatureStatus::Planned);
-    assert!(!row.enabled);
-  }
-
-  /// Every declared feature's key must be reachable through the `keys`
-  /// module: a key declared in `FEATURES` but missing from `keys` (or
-  /// vice versa) would let enforcement and the UI drift apart.
-  #[test]
-  fn declared_keys_match_the_key_table() {
-    let declared: Vec<&str> = FEATURES.iter().map(|f| f.key).collect();
-    let table = [
-      keys::SPLIT_PROCESS,
-      keys::OS_POLICY,
-      keys::STRICT_VALIDATION,
-      keys::BROKERED_PERMISSIONS,
-      keys::HTTP3,
-      keys::ZERO_COPY,
-      keys::WEB_PLATFORM,
-      keys::AUTOMATION,
-    ];
-    for key in table {
-      assert!(
-        declared.contains(&key),
-        "key {key} declared in FEATURES but not in keys"
-      );
-    }
-    assert_eq!(declared.len(), table.len(), "keys table must match FEATURES exactly");
-  }
-}
+mod tests;

@@ -13,7 +13,8 @@ workspace manifest — is MPL-2.0 for all published packages.
 Adopt **MPL-2.0** for every crate in this workspace, matching Servo:
 
 1. Each crate's manifest sets `license = "MPL-2.0"`.
-2. The full license text lives in `LICENSE` (identical to Servo's).
+2. The full license text lives in `LICENSE` (the standard Mozilla Public
+    License, Version 2.0).
 3. `deny.toml` allows `MPL-2.0` alongside the existing permissive licenses;
     MPL-2.0 is file-level copyleft, so it does not infect permissively
     licensed dependencies, but other copyleft licenses still require an ADR.

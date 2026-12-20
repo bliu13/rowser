@@ -5,12 +5,12 @@
 //! This crate separates two orthogonal axes:
 //!
 //! - **Operating system** — `os/<name>.rs`, one file per OS
-//!   (`os/unix.rs`, `os/darwin.rs`; `os/windows.rs` to come), selected by the
-//!   flat `#[cfg]` table in this file.
+//!   (`os/unix.rs`, `os/darwin.rs`, `os/windows.rs`), selected by the flat
+//!   `#[cfg]` table in this file.
 //! - **Instruction set** — the `arch` module, one submodule per ISA
-//!   (`arch/x86_64.rs`, `arch/aarch64.rs`, `arch/riscv64.rs` as they are
-//!   needed). Architecture facts are CPU properties (cache lines, atomic
-//!   widths, feature detection); they never mix into OS modules.
+//!   (`arch/x86_64.rs`, `arch/aarch64.rs`, `arch/riscv64.rs`). Architecture
+//!   facts are CPU properties (cache lines, atomic widths, feature
+//!   detection); they never mix into OS modules.
 //!
 //! The rule for auditing: anything OS- or architecture-specific must be
 //! importable by reading exactly one module. Generic logic never contains
@@ -25,11 +25,10 @@
 //!
 //! # Adding an OS
 //!
-//! 1. Create `os/<name>.rs` implementing [`Platform`] (or re-exporting a
-//!    close relative's implementation when the OS is a close relative, e.g.
-//!    PureDarwin reuses the macOS module).
-//! 2. Add one `#[cfg]` selector below.
-//! 3. Nothing else in the workspace changes.
+//! Create the module in `os/`, gate it in `os.rs`, and add its selector to
+//! the flat table below. The full procedure — `Platform` requirements, the
+//! negated-list update, verification — lives in
+//! `docs/how-to/add-an-operating-system.md`.
 //!
 //! Unsupported OSes compile to [`Unsupported`], which reports honestly at
 //! runtime instead of failing to build on machines we have not tested.
@@ -49,6 +48,9 @@ pub use os::unix::UnixPlatform;
 #[cfg(target_os = "macos")]
 pub use os::darwin::DarwinPlatform;
 
+#[cfg(target_os = "windows")]
+pub use os::windows::WindowsPlatform;
+
 /// Capabilities that vary by operating system.
 ///
 /// Deliberately tiny. Every method must be trivially explainable in a review;
@@ -64,6 +66,40 @@ pub trait Platform {
   /// session as uncontained and surface that to the user rather than
   /// silently proceeding.
   fn sandbox_primitive(&self) -> Option<SandboxPrimitive>;
+
+  /// The kernel containment primitive the *engine's* content-process machinery
+  /// can drive on this OS — Servo's gaol-backed kernel sandbox on x86-64
+  /// Linux, its Seatbelt profile on x86-64 macOS; elsewhere the engine has
+  /// nothing to contain with and content would run unsandboxed. The ISA axis
+  /// narrows this further — see [`engine_sandbox_support`].
+  ///
+  /// This mirrors Servo's support matrix, not ours: it answers what the
+  /// engine *could* be contained with once content runs in its own process,
+  /// which is why it differs from [`Platform::sandbox_primitive`] (what we
+  /// drive ourselves). Combined with the ISA axis by
+  /// [`engine_sandbox_support`]. Like every method here, it reports
+  /// availability — never an enforced session; enforcement is a separate
+  /// gated decision (`browser_sandbox::content_confinement` combines this
+  /// answer with the user's toggle).
+  fn engine_sandbox_primitive(&self) -> Option<SandboxPrimitive>;
+
+  /// Whether the engine's content-containment chain can be safely
+  /// *activated* on this OS.
+  ///
+  /// [`Platform::engine_sandbox_primitive`] answers what exists
+  /// (availability); this answers whether switching it on here actually
+  /// works — a separate question with its own evidence base, and one the
+  /// two axes can answer differently. Only meaningful where the
+  /// availability answer is `Some`; where there is nothing to contain
+  /// with, the honest answer is no.
+  ///
+  /// Consumers must keep the two apart: a platform may offer a primitive
+  /// while declining to activate it — x86-64 Linux today, whose gaol chain
+  /// deterministically kills content processes (evidence in ADR-0001's
+  /// revision history). [`crate::engine_sandbox_activatable`] is the root
+  /// accessor; `browser_sandbox::content_confinement` combines this answer
+  /// with availability and the user's toggle.
+  fn engine_sandbox_activatable(&self) -> bool;
 
   /// The mechanism for spawning a reduced-privilege content process.
   fn process_spawn_support(&self) -> ProcessSpawnSupport;
@@ -87,10 +123,15 @@ pub enum SandboxPrimitive {
   /// seccomp-bpf syscall filter plus namespaces (Linux).
   SeccompNamespaces,
   /// Landlock access control (Linux, additive to seccomp).
+  ///
+  /// Not yet driven; see `os/unix.rs`.
   Landlock,
   /// Seatbelt / App Sandbox (macOS).
   Seatbelt,
   /// AppContainer (Windows).
+  ///
+  /// Not driven; see `os/windows.rs`. Servo's content-process machinery has
+  /// no Windows profile at all, so neither axis reports it today.
   AppContainer,
   /// Capsicum capability mode: `cap_enter(2)` restricts the process to
   /// operations on explicitly granted descriptors (`cap_rights_limit(2)`),
@@ -186,8 +227,9 @@ pub enum Packaging {
 
 /// Fallback for operating systems we have not implemented yet.
 ///
-/// Reports `None` sandboxing and no reduced-privilege spawn, so the broker
-/// fails closed and the user sees an honest "uncontained" state.
+/// Reports `None` on both containment axes (self-driven and engine) and no
+/// reduced-privilege spawn, so the broker fails closed and the user sees an
+/// honest "uncontained" state.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unsupported;
 
@@ -200,12 +242,60 @@ impl Platform for Unsupported {
     None
   }
 
+  fn engine_sandbox_primitive(&self) -> Option<SandboxPrimitive> {
+    None
+  }
+
+  fn engine_sandbox_activatable(&self) -> bool {
+    // No primitive to activate; fails closed like every other answer here.
+    false
+  }
+
   fn process_spawn_support(&self) -> ProcessSpawnSupport {
     ProcessSpawnSupport {
       reduced_privilege_spawn: false,
       confine_at_spawn: false,
     }
   }
+}
+
+/// Whether engine-side content-process containment can be driven on this
+/// OS+ISA combination — Servo's support matrix, mirrored honestly.
+///
+/// The two axes stay separate until here: the OS axis is the selected
+/// [`Platform`]'s [`Platform::engine_sandbox_primitive`], the ISA axis is the
+/// `arch` module's `engine_sandbox_supported`. Where either says no —
+/// Windows, the BSDs, Redox, RISC-V, and every non-x86-64 ISA (aarch64
+/// included) — the answer is `None` and the caller reports no containment
+/// rather than claiming some.
+///
+/// This is *availability*, not enforcement: it answers "could Servo's
+/// machinery confine content here if it ran in its own process?".
+/// Enforcement is a separate gated decision: `browser_sandbox::content_confinement`
+/// ANDs this answer with the `sandbox.os_policy` toggle, and the engine
+/// applies it only where content really runs in its own process; reports
+/// must never blur those lines (hard rule: never claim a security capability
+/// that is not enforced).
+pub fn engine_sandbox_support() -> Option<SandboxPrimitive> {
+  platform()
+    .engine_sandbox_primitive()
+    .filter(|_| arch::engine_sandbox_supported())
+}
+
+/// Whether the engine's content-containment chain can be safely activated
+/// on this OS — the second, separate question behind
+/// [`engine_sandbox_support`].
+///
+/// Availability says what Servo's matrix offers here; activation says
+/// whether switching it on actually works. The two diverge on x86-64
+/// Linux, where the gaol chain is known to kill content deterministically
+/// (mechanism documented in `os/unix.rs`; evidence in ADR-0001's revision
+/// history), so availability stands while activation is declined. Only
+/// meaningful where [`engine_sandbox_support`] answers `Some`; enforcement
+/// combines this answer with availability and the toggle in
+/// `browser_sandbox::content_confinement`.
+pub fn engine_sandbox_activatable() -> bool {
+  platform().engine_sandbox_activatable()
 }
 
 /// The platform implementation for the OS being compiled for.
@@ -246,19 +336,28 @@ pub fn platform() -> os::darwin::DarwinPlatform {
   os::darwin::DarwinPlatform
 }
 
-// Windows: AppContainer confinement. The implementation module lands with the
-// first Windows-specific work; until then the honest fallback is used.
-//
-// Windows is deliberately NOT emulated in CI. GitHub Actions runs the
-// Windows matrix rows on real `windows-latest` runners, so the code is
-// compiled natively for `*-pc-windows-msvc` (a Tier 1 target with host
-// tools). Wine would only ever add an *execution* layer on top of a build
-// that already runs natively, and it cannot validate Windows containment
-// anyway: AppContainer is enforced by the Windows kernel, which Wine does
-// not implement. Running here would prove less than the native build does.
-// TODO(win): add os/windows.rs with an AppContainer-backed Platform impl.
-// (Path is relative to this crate's src/.)
+// Windows CI runs natively on `windows-latest`, no Wine layer; rationale
+// in `os::windows`.
 #[cfg(target_os = "windows")]
+pub fn platform() -> os::windows::WindowsPlatform {
+  os::windows::WindowsPlatform
+}
+
+// Fallback selector for OSes the table above does not name: it compiles to
+// [`Unsupported`], which reports honestly at runtime instead of failing to
+// build on machines we have not tested (the module doc's promise; the
+// fail-closed row in docs/explanation/safety-model.md). The negated list
+// must stay in sync with every selector above — and with the fallback arm
+// of `current_os_name` below.
+#[cfg(not(any(
+  target_os = "linux",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd",
+  target_os = "redox",
+  target_os = "macos",
+  target_os = "windows"
+)))]
 pub fn platform() -> Unsupported {
   Unsupported
 }
@@ -309,92 +408,4 @@ pub const fn current_os_name() -> &'static str {
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
-mod tests {
-  use super::*;
-
-  /// The selected platform must name itself consistently with the cfg table.
-  #[test]
-  fn selected_platform_matches_compile_time_os() {
-    let p = platform();
-    // Unsupported reports "unsupported"; everything else must agree with
-    // current_os_name(), which is derived from the same cfg conditions.
-    if p.name() != "unsupported" {
-      assert_eq!(p.name(), current_os_name());
-    }
-  }
-
-  #[test]
-  fn unsupported_fails_closed() {
-    let u = Unsupported;
-    assert_eq!(u.sandbox_primitive(), None);
-    assert!(!u.process_spawn_support().reduced_privilege_spawn);
-    assert!(!u.process_spawn_support().confine_at_spawn);
-  }
-
-  /// Linux must select seccomp; this pins the selector table.
-  #[cfg(target_os = "linux")]
-  #[test]
-  fn linux_selects_seccomp() {
-    let p = platform();
-    assert_eq!(p.name(), "linux");
-    assert!(p.sandbox_primitive().is_some());
-  }
-
-  /// BSDs and Redox currently share the Unix module but must still report
-  /// distinct names so diagnostics are truthful.
-  #[cfg(any(
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "redox"
-  ))]
-  #[test]
-  fn bsd_family_reports_its_own_name() {
-    let p = platform();
-    assert_ne!(p.name(), "unsupported");
-    assert_eq!(p.name(), current_os_name());
-  }
-
-  /// Every Unix family member must expose the same trait surface, with
-  /// sandbox availability differing only where documented.
-  #[test]
-  fn unix_family_members_agree_on_interface() {
-    let linux = UnixPlatform::linux();
-    let freebsd = UnixPlatform::freebsd();
-    let netbsd = UnixPlatform::netbsd();
-    let openbsd = UnixPlatform::openbsd();
-    let redox = UnixPlatform::redox();
-    assert_ne!(linux.name(), freebsd.name());
-    assert_ne!(freebsd.name(), netbsd.name());
-    assert_ne!(netbsd.name(), openbsd.name());
-    assert_ne!(openbsd.name(), redox.name());
-    assert!(linux.sandbox_primitive().is_some());
-    // BSDs and Redox declare no sandbox until the driving code exists.
-    assert_eq!(freebsd.sandbox_primitive(), None);
-    assert_eq!(netbsd.sandbox_primitive(), None);
-    assert_eq!(openbsd.sandbox_primitive(), None);
-    assert_eq!(redox.sandbox_primitive(), None);
-  }
-
-  /// The unsupported fallback is always compilable, on any OS.
-  #[test]
-  fn unsupported_is_available_everywhere() {
-    let u = Unsupported;
-    assert_eq!(u.name(), "unsupported");
-  }
-
-  /// The `Platform` trait's default `deployment_environment` reports
-  /// nothing detected: a platform that does not override it must fail
-  /// closed, never guess. Also pins `is_unknown` for the empty env —
-  /// the only honest value on an OS without a detection path.
-  #[test]
-  fn default_deployment_environment_reports_unknown() {
-    // `Unsupported` does not override the default method, so this covers
-    // the trait default itself (lines that OS modules never reach).
-    let env = Unsupported.deployment_environment();
-    assert!(env.is_unknown());
-    assert!(env.mac.is_none());
-    assert!(env.packaging.is_none());
-    assert!(!env.containerized);
-  }
-}
+mod tests;

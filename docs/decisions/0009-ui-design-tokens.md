@@ -50,8 +50,8 @@ radii, colour) does.
   config change, not a widget refactor; persisting a user choice or
   following the OS live later is a change to the preference resolution,
   not to widget code.
-- **Spacing scale is a 4 pt base** (`XS`=4, `SM`=8, `MD`=12, `LG`=16,
-  `XL`=20). Every gap and padding in the UI is a multiple of it.
+- **Spacing scale is a 4 pt base.** Every gap and padding in the UI is a
+  multiple of it.
 - **Token values live in `theme.rs` only.** Widget code references tokens;
   literals in widget files are a review red flag.
 

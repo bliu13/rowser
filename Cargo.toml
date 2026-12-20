@@ -9,6 +9,7 @@ members = [
   "crates/browser-frames",
   "crates/browser-engine-servo",
   "crates/shell-iced",
+  "crates/shell-cli",
   "crates/browser-entry",
 ]
 
@@ -17,19 +18,9 @@ edition = "2024"
 version = "0.1.0"
 rust-version = "1.88"
 
-# MSRV policy (ADR-0008):
-#   - `rust-version = "1.88"` is the minimum that compiles the workspace.
-#   - Local development pins a newer stable (rust-toolchain.toml) for PGO and
-#     the latest features; that's separate from the supported floor.
-#   - Dependabot updates Cargo.lock on PRs; CI must pass `--locked` so it
-#     never silently bumps transitive deps. When a dep's MSRV rises above our
-#     floor, the fix is to bump `rust-version` (and update `rust-toolchain.toml`
-#     if the new floor becomes the development target).
-#   - Enforced: `cargo clippy --workspace -- -D clippy::incompatible_msrv`
-#     catches uses of std/sync APIs that broke after our floor.
-#   - Rationale: the floor tracks the newest MSRV among dependencies we rely
-#     on (iced 0.14 requires 1.88). Moving it up is a deliberate decision, not
-#     an accident; edition 2024 still requires nothing above 1.85.
+# MSRV policy lives in ADR-0008 (docs/decisions/0008-release-model.md): the
+# floor tracks the newest dependency MSRV, and moving it is a deliberate,
+# recorded decision — never an accident of a dependency bump.
 
 [workspace.dependencies]
 # `derive` only: this workspace serializes plain data (enums/structs of String,
@@ -49,11 +40,8 @@ env_logger = "0.11"
 # waker with broker commands on one thread without polling.
 crossbeam-channel = "0.5"
 
-# Refcounted byte buffers for the frame seam: `browser-frames` stores frame
-# pixels as `Bytes`, so a frame passed between engine, shell and UI shares one
-# allocation instead of being copied per frame. Every build that uses the frame
-# path already links `bytes` (iced for the UI, Servo's HTTP stack for the
-# engine) and cargo unifies the version, so this adds no compilation cost.
+# Refcounted frame buffers for the frame seam; rationale in
+# `crates/browser-frames/Cargo.toml`.
 bytes = "1"
 
 # Internal crates: versioned path deps so cargo-deny sees them as pinned
@@ -74,6 +62,9 @@ shell-iced = { path = "crates/shell-iced", version = "0.1.0" }
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
+# `cfg(verus_only)` gates spec code compiled only by `cargo verus verify`
+# (ADR-0013); declaring it keeps ordinary builds from warning unexpectedly.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

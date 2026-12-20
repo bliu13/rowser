@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<!-- Navigation-gate fixture (allow side): the script navigates itself to
+    another loopback page once parsing is done. The adapter's gate must let
+    it through - a gate that refused policy-compliant http(s) URLs would be
+    just as broken as one that allowed refused schemes. Deferred past
+    parsing for the same reason as navigation_refused.html: Servo 0.9's
+    mid-parse navigation bookkeeping swallows the document's own
+    completion, and the session observes the outcome from its
+    post-completion paint grace instead. -->
+<html>
+  <head>
+    <title>navigation gate source</title>
+  </head>
+  <body>
+    <p>navigating onward</p>
+    <script>
+      setTimeout(function () {
+        location.href = location.origin + "/next.html";
+      }, 300);
+    </script>
+  </body>
+</html>

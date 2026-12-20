@@ -6,28 +6,46 @@
 # stricter settings, and two sources of truth for one rule drift apart.
 # Full docs: https://megalinter.io/latest/config-file/
 
-# Linters to run. Everything else MegaLinter supports is disabled.
-# Values are descriptor keys; MegaLinter activates every linter of each
-# listed descriptor (e.g. BASH activates shellcheck + shfmt).
-ENABLE:
-  - BASH
-  - ACTION
-  - YAML
-  - MARKDOWN
-  - JSON
-  - EDITORCONFIG
-  - SPELL
+# Linters to run, named one by one. ENABLE_LINTERS, not ENABLE, on purpose:
+# enabling a descriptor activates EVERY linter under it, which would silently
+# add tools this project never chose (see the exclusions below). Every name
+# here exists in the documentation flavor image at the pinned MegaLinter
+# version, so none of them is skipped for missing binaries.
+ENABLE_LINTERS:
+  # Shell scripts
+  - BASH_SHELLCHECK
+  - BASH_SHFMT
+  # GitHub Actions workflows
+  - ACTION_ACTIONLINT
+  - ACTION_ZIZMOR
+  # Data formats
+  - YAML_YAMLLINT
+  - MARKDOWN_MARKDOWNLINT
+  - JSON_JSONLINT
+  # Editor/tool config
+  - EDITORCONFIG_EDITORCONFIG_CHECKER
+  # Spelling + link checking
+  - SPELL_CSPELL
+  - SPELL_LYCHEE
 
 # Deliberately excluded, with reasons:
 #   RUST_CLIPPY / RUST_FMT  — already enforced by CI (host-checks), stricter here.
 #   COPYPASTE_JSCPD         — fires on deliberate validator test-matrix patterns.
 #   SPELL_CODESPELL         — cspell with a project dictionary fits browser
 #                             vocabulary better (WebDriver, compositor, ...).
+#   SPELL_PROSELINT / SPELL_VALE — prose-style linters; markdown style rules
+#                             are markdownlint's job (.markdownlint.json).
+#   PRETTIER / V8R variants of YAML/JSON, MARKDOWN_RUMDL,
+#   MARKDOWN_MARKDOWN_TABLE_FORMATTER, BASH_EXEC — formatting and linting
+#                             preferences this project has not agreed to;
+#                             adding one is a deliberate decision, not a
+#                             side effect of enabling a descriptor.
 #   TOML                    — MegaLinter ships no TOML linter; cargo tooling
 #                             (fmt/clippy/deny) already covers manifests.
 
 # cspell: browser/Servo/Rust vocabulary that is not in default dictionaries.
 # The word list itself lives in .cspell.json (see ADR-0007).
+# lychee: auto-discovers lychee.toml at the repo root for its exclusions.
 
 # Markdown: docs are Diataxis-organized; allow long lines in prose tables.
 # Configured via .markdownlint.json (markdownlint's own config file), which

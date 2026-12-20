@@ -18,26 +18,35 @@ graph TB
 
 Containment is delegated to kernel-enforced policy (seccomp/Landlock,
 Capsicum, pledge/unveil, Seatbelt, AppContainer) rather than hand-rolled
-memory safety — the approach Chromium and Firefox take.
+memory safety — the approach Chromium and Firefox take. The list names
+mechanisms per OS family, not a claim that rowser drives them all: the
+platform layer reports what an OS actually offers and fails closed when
+nothing can be enforced ([safety-model.md](safety-model.md)).
 
 ## Level 2 — Containers
 
-Split mode is a thread today; the dashed boundary is the intended process
-split, which the same contract already supports. Concurrency is OS threads +
-typed channels (ADR-0005): the engine worker is a separate thread, and the
-only thing crossing the boundary is protocol messages.
+With the `servo` feature, Split mode runs real content processes: Servo's
+multiprocess machinery re-execs the binary with `--content-process <token>`
+for each child, and both entry binaries dispatch that pair before any shell
+startup. The stub build still runs both modes as threads. Concurrency is OS
+threads + typed channels (ADR-0005): the broker's seam carries only protocol
+messages; content processes sit behind Servo's own IPC. Whether they are
+kernel-confined depends on the `sandbox.os_policy` toggle and this OS+ISA
+pair having a profile — enforcement is gated on both (see Known gaps).
 
 ```mermaid
 graph TB
     subgraph broker["Privileged broker (UI thread)"]
         shell["shell-iced"]
+        cli["shell-cli (headless console REPL)"]
         core["browser-core"]
         sandbox["browser-sandbox"]
         config["browser-config"]
     end
-    subgraph worker["Engine worker (thread today, process later)"]
+    subgraph worker["Engine worker (thread; Servo split adds content processes)"]
         engine["browser-engine-servo (stub; real Servo behind the servo feature)"]
     end
+    content["Servo content process (re-exec'd child, Split mode + servo feature only; kernel-confined where the platform supports it)"]
     proto["browser-protocol"]
     platform["browser-platform"]
     frames["browser-frames (process-wide frame store)"]
@@ -46,6 +55,11 @@ graph TB
     shell --> sandbox
     shell --> engine
     shell --> frames
+    shell --> config
+    cli --> core
+    cli --> sandbox
+    cli --> engine
+    cli --> config
     core --> proto
     core --> config
     sandbox --> proto
@@ -54,26 +68,38 @@ graph TB
     engine --> proto
     engine --> config
     engine --> frames
+    engine -->|"servo feature"| sandbox
+    engine -.->|"Servo's own IPC; content never crosses the broker seam"| content
     shell -.->|"typed channels"| proto
+    cli -.->|"typed channels"| proto
     proto -.->|"typed channels"| engine
 ```
+
+The broker side has two frontends: `shell-iced` (windowed) and `shell-cli`
+(headless console REPL). Both host the same `browser-core` broker over the
+same typed seam; the console renders no frames and hosts no driver server.
+The wiring between them is deliberately duplicated — a shared "shell base"
+would hide exactly the drift the pair exists to detect.
 
 Trust flows inward; **content is hostile on the way back** — every inbound
 event passes sandbox validation before the broker applies it.
 
 Rendered frames never ride the event channel: the engine publishes RGBA
 pixels into the process-wide `browser-frames` store and announces them with a
-`FrameReady` event carrying only the store name; the shell pulls the frame
-when it needs to render. Same process today, so this is a plain shared store;
-the store name is already an IPC-safe descriptor, so the split into separate
-processes moves the pixels behind a shared-memory handle without a protocol
-change.
+`FrameReady` event carrying the frame's name and size, never its bytes; the
+shell pulls the frame when it needs to render. Painting (WebRender) stays in
+the browser process even in Servo's split mode — content processes do not
+paint — so the store remains a plain in-process shared store even when
+content runs in child processes. The store name is already an IPC-safe
+descriptor, so pixels that ever do cross a boundary could move behind a
+shared-memory handle without a protocol change.
 
 The same channel seam is the browser's automation surface: an external
 driver (test harness or LLM) reaches the shell through injected channels and
-speaks `browser-protocol` messages. `crates/browser-entry/tests/headless_smoke.rs`
-is the headless CI smoke test that proves this path works without a display
-(see ADR-0005; the control protocol decision is ADR-0006).
+speaks `browser-protocol` messages; the seam is proven without a display by
+`shell-iced`'s tests, and the headless binary is smoke-tested as a subprocess
+in `crates/browser-entry/tests/headless_smoke.rs` (see ADR-0005; the control
+protocol decision is ADR-0006).
 
 State reads that need an answer (`Request::CaptureFrame`) carry their own
 reply channel (ADR-0006), following Servo's embedder pattern: the request
@@ -85,6 +111,11 @@ is answered once per frame — the descriptor is consumed, so a repeat request
 for the same frame gets `Reply::Unavailable`, distinct from `Reply::Refused`
 (the gate is off, or the view was never issued).
 
+The runtime view of this seam — what crosses it at spawn, per pump tick,
+and teardown, with backpressure and teardown behaviour — is traced in
+[`shell-engine-integration.md`](shell-engine-integration.md); how user input
+crosses it is [`input-handling.md`](input-handling.md).
+
 ## Media delegation
 
 Audio/video playback is delegated entirely to Servo's media stack
@@ -95,10 +126,31 @@ sinks, or device enumeration.
 Hardware decode is preferred (VA-API/VDPAU on Linux, VideoToolbox on macOS,
 Media Foundation on Windows) with a mandatory software-decode fallback;
 the engine's backend selects the element. Codec libraries and GPU drivers
-are untrusted C surfaces fed content-derived bitstreams, so decode runs
-inside the sandboxed content process — contained by the same isolation and
-kernel sandbox as everything else, never trusted by the broker (see
-[`threat-model.md`](threat-model.md)).
+are untrusted C surfaces fed content-derived bitstreams, so decode is
+designed to run inside the content process — contained by the same process
+isolation and, where the platform supports it, the kernel sandbox — and
+never trusted by the broker (see [`threat-model.md`](threat-model.md)).
+
+Status: playback is opt-in and unverified. Servo's crates.io release does
+not enable its GStreamer feature anywhere on its own, so a plain build
+compiles Servo's dummy media backend — playback silently does nothing.
+The `media` cargo feature on `browser-engine-servo` switches the backend;
+the build host then needs GStreamer >= 1.18 development files, and runtime
+decoding needs decoder plugins installed. Hardware-decode preference is
+whatever Servo's pipeline selection makes from the plugins present —
+rowser claims nothing beyond that. See [Known gaps](#known-gaps).
+
+Media session _reporting_ is separate from playback and not opt-in: when a
+page sets `navigator.mediaSession` state (or a media element reports a
+title), Servo's delegate callback becomes the protocol's
+`Event::MediaMetadata` / `Event::MediaPlaybackState`, validated like any
+other content-supplied text, accumulated per tab (`browser_core::MediaState`),
+and rendered by the console shell's `tabs` listing. Position state is
+deliberately not on the wire yet — see `Event::MediaMetadata`'s doc comment
+for the rationale and the coalescing plan. The iced shell stores the snapshot
+but does not render it yet. In servo builds these events flow with or
+without the `media` feature: they describe what the page says about its
+media session, not whether audio actually plays.
 
 ## Level 3 — Components (browser-platform)
 
@@ -109,15 +161,24 @@ graph TB
     lib["lib.rs: cfg selector table + Platform trait"]
     os["os.rs: single OS gating point"]
     unix["os/unix.rs, os/darwin.rs"]
-    win["os/windows.rs (to come)"]
-    arch["arch.rs: ISA landing zone"]
+    win["os/windows.rs: honest AppContainer posture"]
+    arch["arch.rs + per-ISA modules: engine containment facts"]
 
     lib --> os --> unix
-    os -.-> win
+    os --> win
     lib --> arch
 ```
 
 Audit rule: "what happens on OS X" = one selector line + one file.
+
+The two axes meet in exactly one place — `engine_sandbox_support()`, plain
+code over the OS module's engine answer and the ISA module's support fact —
+mirroring Servo's content-process containment matrix (gaol on x86-64 Linux,
+Seatbelt on x86-64 macOS, nothing elsewhere — every aarch64 target included)
+without ever mixing axes into one cfg predicate. This axis answers
+availability; enforcement is a separate gated decision (`content_confinement`:
+toggle AND availability AND chain health — `engine_sandbox_activatable()`,
+declined on x86-64 Linux, ADR-0001 — applied only to real content processes).
 
 ## Why
 
@@ -133,11 +194,32 @@ Audit rule: "what happens on OS X" = one selector line + one file.
 
 ## Known gaps
 
-`sandbox.os_policy` unenforced; split mode is a thread; `os/windows.rs`
-unwritten; OpenBSD source-compatible but untested (no stable rustup std);
-automation declared and gated; frame capture served over the request's reply
-channel, with Servo's WebDriver server available behind `--webdriver-port`
-(ADR-0006); no CDP-style DOM or network surface yet;
-media playback unimplemented (specified in
-[Media delegation](#media-delegation) above as Servo's GStreamer stack,
-hardware-decode preferred, software fallback mandatory).
+Engine limitations — where Servo itself deviates or falls short — are
+tracked with stable IDs in [engine-gaps.md](../reference/engine-gaps.md).
+This section records rowser-side and platform status only.
+
+- `sandbox.os_policy` enforcement is wired but platform-gated: split content
+  is confined only when the toggle is on, the mirrored matrix has a profile
+  for that OS+ISA pair (x86-64 Linux and x86-64 macOS), and that chain is
+  healthy enough to activate — x86-64 macOS activates, x86-64 Linux declines
+  by default because its gaol chain is known unhealthy (ADR-0001); everywhere
+  else it stays unsandboxed, and the stub build's split is still a thread.
+  Windows reports no containment on either axis (`os/windows.rs` names the OS
+  truthfully but drives nothing; engine side tracked as EG-08). OpenBSD is
+  source-compatible but untested (no stable rustup std).
+- Automation is declared and gated; frame capture is served over the request's
+  reply channel, with Servo's WebDriver server available behind
+  `--webdriver-port` (ADR-0006); no CDP-style DOM or network surface yet. A
+  driver session attaches to a page that is already open — `NewSession` never
+  creates one (EG-09 in [engine-gaps.md](../reference/engine-gaps.md)) — and
+  only the windowed mode keeps a browser alive long enough for one; the
+  short-lived modes and the candidate keep-alive fix are documented in
+  [cli.md](../reference/cli.md).
+- Media playback is opt-in only — the `media` cargo feature switches Servo
+  from its dummy backend (silent no-op; the default) to its GStreamer stack,
+  unverified on hardware (specified in [Media delegation](#media-delegation)
+  above as Servo's GStreamer stack, hardware-decode preferred, software
+  fallback mandatory); media session reporting (metadata + playback state) is
+  wired through the protocol but unverified — position state is deferred
+  until a seek UI needs it, and the iced shell stores the per-tab snapshot
+  without rendering it yet.

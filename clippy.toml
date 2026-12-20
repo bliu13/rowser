@@ -5,12 +5,7 @@
 # Rule of thumb: a threshold here is a decision, not a tweak — if it loosens
 # a standing rule, record it in the ADRs.
 
-# `too_many_arguments`: constructor-style functions in the protocol and
-# platform crates take a small, fixed set of scalars (bounds, ids, flags).
-# The default of 7 fires on those; 8 keeps the lint meaningful without
-# forcing artificial struct-wrapping of plain scalar parameter lists.
-too-many-arguments-threshold = 8
-
 # `type_complexity`: pinned at the clippy default so a future release cannot
-# silently change what the build enforces.
+# silently change what the build enforces. The lint belongs to
+# `clippy::all`, which the workspace lints enable, so this knob is live.
 type-complexity-threshold = 250
