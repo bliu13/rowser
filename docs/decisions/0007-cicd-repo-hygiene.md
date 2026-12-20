@@ -5,7 +5,7 @@
 ## Context
 
 rowser's CI currently runs Rust-native checks only (tests, clippy, coverage,
-a 15-target cross-build matrix, `cargo-deny`). The repository also contains
+a 12-target cross-build matrix, `cargo-deny`). The repository also contains
 surface area none of those checks cover: shell scripts, GitHub Actions YAML,
 markdown docs, editor/tool config. Three gaps and two additions were on the
 table:
@@ -30,9 +30,12 @@ on pull requests targeting `main`. Configuration
 lives in `.mega-linter.yml` at the repo root, scoped to what the repo
 actually contains:
 
-- **Enabled**: shell scripts (shellcheck/shfmt), GitHub Actions (actionlint),
-  YAML, markdown (markdownlint), JSON, editorconfig, spell-check
-  (cspell with a project dictionary for browser/Servo vocabulary).
+- **Enabled**: shell scripts (shellcheck/shfmt), GitHub Actions (actionlint
+  and zizmor), YAML, markdown (markdownlint), JSON, editorconfig,
+  spell-check (cspell with a project dictionary for browser/Servo
+  vocabulary), and link checking (lychee). The list names linters one by
+  one: MegaLinter's descriptor-level `ENABLE` would activate every linter
+  under a descriptor, including ones this project has not chosen.
 - **Disabled with reasons**: Rust linting (clippy/fmt are already enforced
   by the host-checks job with stricter settings — duplicating them in
   MegaLinter would create two sources of truth for the same rule),
@@ -76,8 +79,14 @@ executes. The trailing version comment is not decoration: it is what lets
 Dependabot resolve the SHA pin and propose a bump. **Removing it silently
 disables Dependabot for that action**, so the comments are load-bearing.
 
-Pin only actions, and only popular, widely-used ones. Shell steps
-(`cargo test`, `cargo-deny`) are not pinned because they are installed from crates.io with `--locked` and already gated by `deny.toml`.
+Pin only actions, and only popular, widely-used ones. Shell steps are not
+pinned because they are not actions to pin: the Rust toolchain comes from
+`rust-toolchain.toml` (both cargo workflows mirror it into a
+`RUST_TOOLCHAIN` env var), helper tools
+(cargo-deny, cargo-llvm-cov) are installed from version-pinned published
+releases with checksum verification, and everything cargo itself fetches
+honors the committed `Cargo.lock` (`--locked`). `deny.toml` gates the
+dependency graph either way.
 
 ### Dependency updates: Dependabot
 
@@ -141,8 +150,8 @@ redundant by design and must be kept in sync.
 
 One pitfall: a job skipped by `if:` (or a run skipped by the `paths` filter)
 does not satisfy a branch-protection requirement — the check stays pending
-and blocks merges. No protection is configured today; if it is added, require
-the `changes` job (or a dedicated gate), not the gated ones.
+and blocks merges. So if a status check is ever made required, require the
+`changes` job (or a dedicated gate), never one of the path-gated jobs.
 
 ## Consequences
 

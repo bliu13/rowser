@@ -4,7 +4,7 @@
 
 ## Context
 
-`browser-sandbox` validates hostile input (event bounds, sizes, view ids),
+`browser-sandbox` validates hostile input (event payload sizes, view ids),
 which is a natural `cargo-fuzz`/libFuzzer target. But the standard fuzzing
 toolchain requires nightly Rust (`-Z sanitizer`, libFuzzer runtime), and
 ADR-0002 commits the workspace to stable-only.
@@ -27,5 +27,5 @@ that implies nightly is "allowed".
 
 **Negative:** validation bugs in size/edge handling go unfound until real
 adversarial traffic or the harness lands. Mitigated today by exhaustive
-branch testing of the validators (workspace coverage ~96% regions / ~97%
-functions, and the validator limit edges are pinned by explicit tests).
+branch testing of the validators — their limit edges are pinned by explicit
+tests.

@@ -1,14 +1,19 @@
 # lychee configuration. MegaLinter's lychee linter runs lychee from the repo
 # root without a config flag, and lychee auto-discovers this file.
 #
-# The CI workflows build the cargo-deny / cargo-llvm-cov download URLs from
-# version variables, so lychee extracts them unexpanded (they still contain
-# `${...}`) and checks the literal templates, which of course 404. The real
-# downloads are verified by checksums pinned in the workflows, so exclude
+# The CI workflows build the cargo-deny / cargo-llvm-cov / verus download
+# URLs from version variables, so lychee extracts them unexpanded (they still
+# contain `${...}`) and checks the literal templates, which of course 404. The
+# real downloads are verified by checksums pinned in the workflows, so exclude
 # these release-download URL prefixes from link checking.
 #
-# Exclude patterns are regular expressions (see lychee.example.toml upstream).
+# Patterns are regular expressions (see lychee.example.toml upstream).
 exclude = [
   '^https://github\.com/EmbarkStudios/cargo-deny/releases/download/',
   '^https://github\.com/taiki-e/cargo-llvm-cov/releases/download/',
+  '^https://github\.com/verus-lang/verus/releases/download/',
 ]
+
+# The render fixtures reference each other with server-rooted paths that only
+# resolve against the fixture test server, not the repository tree.
+exclude_path = ['tests/fixtures/']

@@ -2,10 +2,17 @@
 //!
 //! Two deployment modes share one protocol:
 //! - InProcess: commands/events pass over channels; no OS isolation claimed.
-//! - Split: content runs in a reduced-privilege worker process. OS sandbox
-//!   policy (seccomp-bpf/namespaces/Landlock on Linux, Seatbelt/AppSandbox on
-//!   macOS, AppContainer on Windows) is applied at spawn. Never assume it is
-//!   active: `SandboxStatus` is reported and tested per platform.
+//! - Split: content runs apart from the broker — a thread in stub builds,
+//!   Servo's real content process with the engine feature on. Kernel
+//!   enforcement is not applied by this workspace at all: it belongs to the
+//!   engine, which contains content only where its matrix covers it
+//!   (x86-64 Linux gaol, x86-64 macOS Seatbelt); elsewhere content runs
+//!   uncontained. So never assume enforcement: this crate reports what the
+//!   OS can contain with (`sandbox_status`, `engine_sandbox_support`) and
+//!   ANDs that availability with user intent *and* the platform's
+//!   chain-health answer (`content_confinement`). Reporting coherence is
+//!   tested on every platform; the per-OS facts are pinned in
+//!   `browser-platform`.
 
 use browser_config::{FeatureConfig, keys};
 use browser_platform::{Platform, platform};
@@ -27,8 +34,10 @@ pub fn automation_enabled(config: &FeatureConfig) -> bool {
 }
 
 /// Validate a driver request before the broker acts on it. Same posture as
-/// [`validate_event`]: the driver is untrusted by default, unknown views are
-/// always rejected, and size ceilings are honoured when configured.
+/// [`validate_event`]: the driver is untrusted by default, and unknown views
+/// are always rejected. No [`Request`] variant carries a bounded payload
+/// today, so there is no size ceiling to apply here; a variant that grows
+/// one must validate it the way the event path does.
 ///
 /// Note: this validates the request's *shape*; whether automation is allowed
 /// at all is a separate check ([`automation_enabled`]) the broker makes before
@@ -45,10 +54,6 @@ pub fn validate_request(request: &Request, known_views: impl Fn(browser_protocol
   }
 }
 
-/// Largest accepted dimension for a [`Bounds`] arriving from content.
-/// 16,384 px covers any plausible display or tiled-render surface while
-/// keeping allocations derived from untrusted sizes within sane limits.
-///
 /// A URL string larger than [`Limits::max_string`] is hostile by the same
 /// rule the event path uses: it is capped, not parsed.
 ///
@@ -80,6 +85,81 @@ pub fn sandbox_status() -> Option<browser_platform::SandboxPrimitive> {
   platform().sandbox_primitive()
 }
 
+/// Engine-side containment availability for this OS+ISA pair, mirroring
+/// Servo's content-process support matrix (gaol-backed kernel sandbox on
+/// x86-64 Linux, Seatbelt on x86-64 macOS; nothing elsewhere — the engine
+/// has no profile to contain with there).
+///
+/// This answers what the engine *could* be contained with once content runs
+/// in its own process — availability, never enforcement. Enforcement has its
+/// own gate: [`content_confinement`] combines this answer with the
+/// `sandbox.os_policy` toggle and the platform's chain-health answer;
+/// reports must keep availability, intent, health, and enforcement distinct.
+pub fn engine_sandbox_support() -> Option<browser_platform::SandboxPrimitive> {
+  browser_platform::engine_sandbox_support()
+}
+
+/// Whether this session should ask the engine to confine its content
+/// processes with kernel policy.
+///
+/// Three independent gates, all required — fail-closed in every direction:
+/// - the `sandbox.os_policy` toggle is on (user intent),
+/// - this OS+ISA pair actually has a containment primitive (the mirrored
+///   engine matrix answers `Some` — availability), and
+/// - the platform's containment chain is safe to *activate* here
+///   (`browser_platform::engine_sandbox_activatable`) — or the operator
+///   forces it with `ROWSER_CONTENT_SANDBOX=1`.
+///
+/// Intent alone would be dangerous: Servo's content process panics at
+/// sandbox activation on platforms outside its gaol-backed profile set, so
+/// enabling there trades a contained session for a dead one. Availability
+/// alone would overstate: the toggle is the user's decision to make. And
+/// availability is not health either — x86-64 Linux's chain is known to
+/// kill content at activation (mechanism in `browser_platform`'s `os/unix`,
+/// evidence in ADR-0001's revision history), so activation is declined
+/// there unless forced. The availability answer is passed in rather than
+/// queried here so tests can exercise the intent and availability gates on
+/// every platform.
+pub fn content_confinement(config: &FeatureConfig, support: Option<browser_platform::SandboxPrimitive>) -> bool {
+  let intent = config.is_enabled(keys::OS_POLICY);
+  let available = support.is_some();
+  let activatable = browser_platform::engine_sandbox_activatable();
+  let forced = content_sandbox_forced();
+  if intent && available && !activatable {
+    // Security-relevant state transition, said out loud exactly once per
+    // decision: declining (or forcing) containment changes what runs
+    // uncontained, and reports must never imply otherwise.
+    if forced {
+      log::warn!(
+        "content confinement FORCED via ROWSER_CONTENT_SANDBOX=1 although this platform's engine containment chain is known unhealthy; content processes may die at activation (see ADR-0001)"
+      );
+    } else {
+      log::warn!(
+        "content confinement DECLINED: this platform's engine containment chain is known unhealthy (see ADR-0001); content runs unsandboxed. ROWSER_CONTENT_SANDBOX=1 forces it anyway"
+      );
+    }
+  }
+  intent && available && (activatable || forced)
+}
+
+/// Pure core of the containment-force decision: `ROWSER_CONTENT_SANDBOX=1`
+/// forces engine content confinement even where this platform's chain is
+/// known unhealthy — an explicit operator override for debugging or for
+/// platforms whose health answer has not caught up with reality.
+///
+/// Split from [`content_sandbox_forced`] so the logic is testable without
+/// touching the process environment (the env is shared across parallel
+/// tests; mutating it there would be racy).
+fn content_sandbox_forced_from(content_sandbox_env: Option<String>) -> bool {
+  content_sandbox_env.as_deref() == Some("1")
+}
+
+/// Thin environment wrapper around [`content_sandbox_forced_from`], named
+/// after the `ROWSER_HEADLESS` convention in `browser-entry`.
+fn content_sandbox_forced() -> bool {
+  content_sandbox_forced_from(std::env::var("ROWSER_CONTENT_SANDBOX").ok())
+}
+
 /// Whether the current OS can spawn a reduced-privilege content process that
 /// is confined before any user code runs.
 pub fn can_confine_at_spawn() -> bool {
@@ -92,16 +172,6 @@ pub fn can_confine_at_spawn() -> bool {
 /// diagnostics and packaging adaptation — never claimed as ours to enforce.
 pub fn deployment_environment() -> browser_platform::DeploymentEnvironment {
   platform().deployment_environment()
-}
-
-/// Which containment the broker believes is in effect. Content should fail
-/// closed (refuse sensitive capabilities) when this is `None`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SandboxStatus {
-  /// OS sandbox confirmed applied to the content process.
-  Enforced,
-  /// Degraded mode: process split only, no kernel policy (dev builds).
-  Unrestricted,
 }
 
 /// Validate an event arriving from a content process before the broker acts
@@ -124,14 +194,16 @@ pub const LIMITS: Limits = Limits {
   max_shared_memory: 512 * 1024 * 1024,
   // 64 KiB: beyond any plausible per-row stride for a bounded surface.
   max_stride: 64 * 1024,
-  // 64 KiB: URLs and IME commits larger than this are treated as hostile.
+  // 64 KiB: content-supplied strings (URLs, IME commits, titles, media
+  // fields, frame names) larger than this are treated as hostile.
   max_string: 64 * 1024,
 };
 
 /// Tunable ceilings for content-supplied values.
 ///
-/// Widths are `u64` to match the wire protocol rather than `usize`, so the
-/// comparison does not depend on the target pointer width.
+/// Widths are fixed-width — `u64` for sizes, `u32` for strides — to match
+/// the wire protocol rather than `usize`, so comparisons never depend on
+/// the target pointer width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
   pub max_shared_memory: u64,
@@ -173,7 +245,14 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
         return false;
       }
       match handle {
-        browser_protocol::FrameHandle::SharedMemory { size, .. } => {
+        browser_protocol::FrameHandle::SharedMemory { name, size } => {
+          // The name is content-supplied text like URLs and IME commits. The
+          // shell only uses it as a map key, but the ceiling still stops a
+          // hostile content process from growing broker memory with long keys.
+          if (name.len() as u64) > limits.max_string {
+            log::warn!("dropped FrameReady for view {id} with an oversized frame name");
+            return false;
+          }
           if *size > limits.max_shared_memory {
             log::warn!("dropped oversized frame handle ({size} bytes) for view {id}");
             return false;
@@ -187,6 +266,36 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
           }
           true
         }
+      }
+    }
+    Event::FaviconChanged { id, handle } => {
+      if !known_views(*id) {
+        log::warn!("dropped FaviconChanged for unknown view {id}");
+        return false;
+      }
+      match handle {
+        // Same ceilings as a frame handle: the icon rides the same seam and
+        // gets the same bounds — content-supplied text, fixed-width sizes.
+        Some(browser_protocol::FrameHandle::SharedMemory { name, size }) => {
+          if (name.len() as u64) > limits.max_string {
+            log::warn!("dropped FaviconChanged for view {id} with an oversized store name");
+            return false;
+          }
+          if *size > limits.max_shared_memory {
+            log::warn!("dropped oversized favicon handle ({size} bytes) for view {id}");
+            return false;
+          }
+          true
+        }
+        Some(browser_protocol::FrameHandle::GpuTexture { stride, .. }) => {
+          if *stride > limits.max_stride {
+            log::warn!("dropped oversized favicon stride ({stride}) for view {id}");
+            return false;
+          }
+          true
+        }
+        // "No icon any more" carries no payload; only the view check applies.
+        None => true,
       }
     }
     Event::UrlChanged { id, url } => {
@@ -222,7 +331,44 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
       }
       true
     }
-    Event::LoadState { id, .. } | Event::Crashed { id } | Event::PermissionRequested { id, .. } => {
+    Event::AuthenticationRequested { id, url, .. } => {
+      if !known_views(*id) {
+        log::warn!("dropped AuthenticationRequested for unknown view {id}");
+        return false;
+      }
+      // The url is content-supplied text like UrlChanged and gets the same
+      // ceiling; rejections never echo the payload — an auth url can carry
+      // anything the page put there.
+      if (url.len() as u64) > limits.max_string {
+        log::warn!("dropped oversized AuthenticationRequested for view {id}");
+        return false;
+      }
+      true
+    }
+    Event::MediaMetadata {
+      id,
+      title,
+      artist,
+      album,
+    } => {
+      if !known_views(*id) {
+        log::warn!("dropped MediaMetadata for unknown view {id}");
+        return false;
+      }
+      // Every field is content-supplied text and gets the same ceiling as
+      // URLs and IME commits; one oversized field sinks the whole event.
+      for field in [title, artist, album] {
+        if (field.len() as u64) > limits.max_string {
+          log::warn!("dropped oversized MediaMetadata for view {id}");
+          return false;
+        }
+      }
+      true
+    }
+    Event::LoadState { id, .. }
+    | Event::Crashed { id }
+    | Event::PermissionRequested { id, .. }
+    | Event::MediaPlaybackState { id, .. } => {
       // These carry no bounded payload, but every inbound event must still
       // name a view this broker issued, so a hostile content process cannot
       // forge events for ids it never received.
@@ -237,297 +383,4 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
-mod tests {
-  use super::*;
-  use browser_config::FeatureConfig;
-  use browser_protocol::{Bounds, FrameHandle, LoadState, Permission, Request};
-
-  #[test]
-  fn rejects_events_for_unknown_views() {
-    let ev = Event::UrlChanged {
-      id: 99,
-      url: "https://x.example".into(),
-    };
-    assert!(!validate_event(&ev, |_| false));
-    assert!(validate_event(&ev, |_| true));
-  }
-
-  #[test]
-  fn rejects_oversized_frame_handles() {
-    let ev = Event::FrameReady {
-      id: 1,
-      handle: FrameHandle::SharedMemory {
-        name: "f".into(),
-        size: u64::MAX,
-      },
-    };
-    assert!(!validate_event(&ev, |_| true));
-  }
-
-  #[test]
-  fn bounds_validation_rejects_absurd_sizes() {
-    assert!(
-      Bounds {
-        x: 0,
-        y: 0,
-        width: 1920,
-        height: 1080
-      }
-      .is_valid()
-    );
-    assert!(
-      !Bounds {
-        x: 0,
-        y: 0,
-        width: u32::MAX,
-        height: 10
-      }
-      .is_valid()
-    );
-  }
-
-  #[test]
-  fn load_state_roundtrip() {
-    let ev = Event::LoadState {
-      id: 1,
-      state: LoadState::Complete,
-    };
-    assert!(validate_event(&ev, |_| true));
-  }
-
-  fn oversized_url(id: browser_protocol::ViewId) -> Event {
-    Event::UrlChanged {
-      id,
-      url: "x".repeat((LIMITS.max_string + 1) as usize),
-    }
-  }
-
-  /// With strict validation on (the default), an oversized string is dropped.
-  #[test]
-  fn strict_validation_rejects_oversized_strings() {
-    let config = FeatureConfig::with_defaults();
-    assert!(config.is_enabled(STRICT_VALIDATION_KEY));
-    assert!(!validate_event_configured(&oversized_url(1), &config, |_| true));
-  }
-
-  /// Turning strict validation off relaxes the size ceilings...
-  #[test]
-  fn disabling_strict_validation_relaxes_size_limits() {
-    let mut config = FeatureConfig::with_defaults();
-    assert!(config.set(STRICT_VALIDATION_KEY, false));
-    assert!(validate_event_configured(&oversized_url(1), &config, |_| true));
-  }
-
-  /// ...but never the unknown-view check. That is the boundary that stops
-  /// content impersonating a tab it was not given.
-  #[test]
-  fn disabling_strict_validation_does_not_relax_unknown_views() {
-    let mut config = FeatureConfig::with_defaults();
-    assert!(config.set(STRICT_VALIDATION_KEY, false));
-    assert!(!validate_event_configured(&oversized_url(9_999), &config, |id| id == 1));
-  }
-
-  /// Driver requests are validated like events: unknown views always die,
-  /// regardless of any other setting (ADR-0006).
-  #[test]
-  fn requests_for_unknown_views_are_rejected() {
-    let (reply_tx, _reply_rx) = crossbeam_channel::unbounded();
-    let req = Request::CaptureFrame {
-      id: 9_999,
-      reply: reply_tx,
-    };
-    assert!(!validate_request(&req, |id| id == 1));
-    assert!(validate_request(&req, |id| id == 9_999));
-  }
-
-  /// Automation is a declared Security-tier toggle, off by default.
-  #[test]
-  fn automation_toggle_is_declared_and_off_by_default() {
-    let config = FeatureConfig::with_defaults();
-    assert!(!automation_enabled(&config));
-    let feature = browser_config::Feature::by_key(browser_config::AUTOMATION_ENABLED_KEY)
-      .expect("automation feature must be declared");
-    assert_eq!(feature.tier, browser_config::RiskTier::Security);
-    assert!(!feature.default);
-  }
-
-  #[test]
-  fn gpu_texture_stride_is_bounded() {
-    let ev = |stride: u32| Event::FrameReady {
-      id: 1,
-      handle: FrameHandle::GpuTexture {
-        platform_handle: 7,
-        stride,
-        format: 0,
-      },
-    };
-    assert!(validate_event(&ev(LIMITS.max_stride), |_| true));
-    assert!(!validate_event(&ev(LIMITS.max_stride + 1), |_| true));
-    // Unknown view is rejected regardless of an otherwise valid handle.
-    assert!(!validate_event(&ev(64), |_| false));
-  }
-
-  #[test]
-  fn ime_text_is_bounded_and_view_scoped() {
-    let ev = |text: String| Event::ImeUpdate { id: 1, text };
-    assert!(validate_event(&ev("ok".into()), |_| true));
-    assert!(!validate_event(
-      &ev("x".repeat((LIMITS.max_string + 1) as usize)),
-      |_| true
-    ));
-    assert!(!validate_event(&ev("ok".into()), |_| false));
-  }
-
-  #[test]
-  fn oversized_shared_memory_is_rejected_but_in_range_accepted() {
-    let ev = |size: u64| Event::FrameReady {
-      id: 1,
-      handle: FrameHandle::SharedMemory { name: "f".into(), size },
-    };
-    assert!(validate_event(&ev(LIMITS.max_shared_memory), |_| true));
-    assert!(!validate_event(&ev(LIMITS.max_shared_memory + 1), |_| true));
-  }
-
-  /// Payload-free events are accepted for known views, rejected for unknown
-  /// ones: every inbound event must name a view the broker issued.
-  #[test]
-  fn payload_free_events_require_known_view() {
-    let evs = [
-      Event::Crashed { id: 5 },
-      Event::PermissionRequested {
-        id: 5,
-        permission: Permission::Camera,
-      },
-      Event::TitleChanged {
-        id: 5,
-        title: "t".into(),
-      },
-    ];
-    for ev in &evs {
-      assert!(validate_event(ev, |_| true), "{ev:?}");
-      assert!(!validate_event(ev, |_| false), "{ev:?}");
-    }
-  }
-
-  #[test]
-  fn oversized_title_is_rejected() {
-    assert!(!validate_event(
-      &Event::TitleChanged {
-        id: 1,
-        title: "t".repeat((LIMITS.max_string + 1) as usize),
-      },
-      |_| true
-    ));
-  }
-
-  /// Web URLs are navigable; everything else is refused at the broker even
-  /// though the engine could load it. Fail-closed: a URL arriving from a
-  /// driver or a UI text field is untrusted input.
-  #[test]
-  fn navigable_urls_accept_only_http_and_https() {
-    assert!(validate_navigable_url("https://example.com"));
-    assert!(validate_navigable_url("http://example.com/path?q=1#f"));
-    // Opaque/local schemes: refused, not merely unparseable.
-    assert!(!validate_navigable_url("file:///etc/passwd"));
-    assert!(!validate_navigable_url("data:text/html,<script>alert(1)</script>"));
-    assert!(!validate_navigable_url("javascript:alert(1)"));
-    assert!(!validate_navigable_url("about:config"));
-    assert!(!validate_navigable_url("chrome://settings"));
-    // Not a URL at all.
-    assert!(!validate_navigable_url("not a url"));
-    assert!(!validate_navigable_url(""));
-  }
-
-  /// The URL cap is the same ceiling the event path uses, applied before
-  /// parsing: a hostile-sized string is dropped, never parsed.
-  #[test]
-  fn navigable_url_cap_matches_event_limits() {
-    let huge = format!("https://example.com/{}", "a".repeat((LIMITS.max_string + 1) as usize));
-    assert!(!validate_navigable_url(&huge));
-    // At the cap (but valid shape) it is still judged on scheme, not size.
-    let at_cap = format!("https://example.com/{}", "a".repeat((LIMITS.max_string - 20) as usize));
-    assert!(validate_navigable_url(&at_cap));
-  }
-
-  /// Userinfo and odd-but-legal forms still count as http(s); pin the
-  /// boundary so a future tightening is deliberate.
-  #[test]
-  fn navigable_url_accepts_standard_form_variants() {
-    assert!(validate_navigable_url("HTTPS://EXAMPLE.COM"));
-    assert!(validate_navigable_url("https://user:pass@example.com/"));
-    assert!(validate_navigable_url("https://example.com:8443/x"));
-    // A relative reference has no scheme: refused.
-    assert!(!validate_navigable_url("/relative/path"));
-  }
-
-  #[test]
-  fn bounds_reject_negative_coordinates_and_zero_dimensions() {
-    // is_valid only bounds dimension magnitude; coordinates and zero size
-    // are the caller's concern. Pin the current contract so a future
-    // tightening is a deliberate change.
-    assert!(
-      Bounds {
-        x: -1,
-        y: 0,
-        width: 10,
-        height: 10
-      }
-      .is_valid()
-    );
-    assert!(
-      Bounds {
-        x: 0,
-        y: 0,
-        width: 0,
-        height: 0
-      }
-      .is_valid()
-    );
-    assert!(
-      !Bounds {
-        x: 0,
-        y: 0,
-        width: browser_protocol::MAX_DIMENSION + 1,
-        height: 1
-      }
-      .is_valid()
-    );
-  }
-
-  /// The configured validator must agree with the strict default.
-  #[test]
-  fn configured_validation_matches_strict_default() {
-    let config = FeatureConfig::with_defaults();
-    let ev = oversized_url(1);
-    assert_eq!(
-      validate_event(&ev, |_| true),
-      validate_event_configured(&ev, &config, |_| true)
-    );
-  }
-
-  /// On Linux the platform layer must report a real primitive; elsewhere
-  /// this test documents the honest fallback.
-  #[cfg(target_os = "linux")]
-  #[test]
-  fn linux_platform_reports_seccomp() {
-    assert!(sandbox_status().is_some());
-    assert!(can_confine_at_spawn());
-  }
-
-  #[cfg(not(target_os = "linux"))]
-  #[test]
-  fn non_linux_platform_reports_honestly() {
-    // Either a primitive is reported, or confinement is explicitly off.
-    // The point is that we never claim confinement we cannot provide.
-    let _ = sandbox_status();
-    let _ = can_confine_at_spawn();
-  }
-
-  /// The deployment probe must not panic on any OS and must report
-  /// something coherent (unknown, or at least one marker set).
-  #[test]
-  fn deployment_environment_probe_is_safe_everywhere() {
-    let env = deployment_environment();
-    assert!(!env.containerized || env.packaging.is_some());
-  }
-}
+mod tests;

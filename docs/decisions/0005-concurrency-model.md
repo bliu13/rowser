@@ -53,17 +53,19 @@ layer between shell, broker, and engine:
   events pass through a bounded queue (`EVENT_QUEUE_CAPACITY`) before
   reaching the broker, so a flooded or compromised content process cannot
   grow broker memory without bound. Drop policy: stale `ImeUpdate` commits
-  are dropped first (a newer commit supersedes an older one); state-transition
-  events (`UrlChanged`, `LoadState`, `Crashed`, `PermissionRequested`,
-  `TitleChanged`) are kept and the oldest is evicted only when nothing
-  droppable remains. `browser-sandbox` validation caps payload sizes
-  independently.
+  are dropped first (a newer commit supersedes an older one); terminal
+  signals — a finished or failed load, a crash — are evicted last, and
+  other buffered events give way oldest-first (the oldest goes when every
+  buffered event is terminal). A `FrameReady` that cannot be queued is
+  logged loudly rather than dropped silently. `browser-sandbox`
+  validation caps payload sizes independently.
 
 ## Consequences
 
 **Positive:** the concurrency model is auditable in one read; no executor,
 no runtime, no `unsafe` in scheduling code; the protocol crate stays the only
-place cross-boundary data is defined.
+place typed channel data is defined (rendered pixels ride the
+`browser-frames` side channel instead).
 
 **Negative:** per-event latency is channel latency rather than a tuned work
 queue — acceptable at browser scale, where frame pacing dominates. The
@@ -77,20 +79,25 @@ multiplexing that the real adapter requires and that no std channel offers.
 - Servo adapter integration reveals threading requirements our channels do
   not model.
 - Real rendering exposes IPC congestion requiring a larger capacity or a
-  smarter coalescing policy than the current drop-oldest (control messages
-  must stay small and asynchronous).
+  smarter coalescing policy than the current eviction policy (control
+  messages must stay small and asynchronous).
 - A workload in our crates becomes I/O-bound enough to justify an executor.
 
-## Related: testability and external control
+## Related
 
-The same typed-channel architecture is the sanctioned automation seam: an
-external driver (test harness or LLM) reaches the browser through
-`Shell::with_channels` + the engine's channel endpoints, speaking
-`browser-protocol` messages; headless CI smoke tests use this today. The
-shape of external control is decided in ADR-0006: the same typed seam is
-the control plane, WebDriver is the standard protocol (the engine ships its
-server), and CDP-style control waits for rendering to justify a surface.
-Frame capture is served from the frame store: the shell answers with the
-`FrameHandle` of the frame the engine announced, consumed on answer, and the
-answer travels back on a channel the request carries (ADR-0006) — one shape
-across threads and processes.
+The same typed-channel seam is the sanctioned automation surface: external
+drivers (test harnesses, LLMs) speak `browser-protocol` through injected
+channels, and frame capture rides the request's reply channel. The design
+is decided in ADR-0006; its wiring is documented in
+`docs/explanation/architecture.md`.
+
+## Revision history
+
+- **The process split landed without the seam crossing a process**: the
+  Decision above anticipated split-mode endpoints carrying real IPC; in the
+  Servo build the engine side of the seam still runs on a worker thread in
+  this process — Servo's own content-process handling is internal to it
+  (see ADR-0001's revision history). The property that mattered held
+  anyway: both topologies hand back the same endpoint pair and callers
+  cannot tell them apart. Crossbeam's `Send + Sync` remains why it was
+  chosen; the seam simply has no reason to cross a process.

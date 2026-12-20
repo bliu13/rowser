@@ -3,8 +3,10 @@
 //! the sandbox layer); shells only present and forward.
 
 use browser_config::{FeatureConfig, keys};
-use browser_protocol::{Permission, ViewId};
+use browser_protocol::{LoadState, Permission, PlaybackState, ViewId};
 use std::collections::HashMap;
+
+pub mod address;
 
 /// Machine key of the brokered-permissions toggle, referenced from the
 /// centralized key table in `browser-config` so it cannot drift from the
@@ -15,11 +17,18 @@ const BROKERED_PERMISSIONS_KEY: &str = keys::BROKERED_PERMISSIONS;
 pub struct BrowserState {
   tabs: HashMap<ViewId, Tab>,
   next_view_id: ViewId,
-  /// Per-tab permission grants. Empty means denied; only the broker sets these.
-  permissions: HashMap<ViewId, Vec<Permission>>,
-  /// Per-tab permission requests awaiting the user's decision. Content can
-  /// only request; the broker records the outcome (ADR-0006).
-  pending: HashMap<ViewId, Vec<Permission>>,
+  /// One explicit state per (tab, permission) — ADR-0012 phase 2 replaced
+  /// the separate grants/pending collections with this single record set.
+  /// Absence of a record means *not requested*: either never asked or
+  /// denied away (denial leaves no trace). Only the broker writes these;
+  /// shells read through `held_permissions` / `pending_permissions`.
+  permissions: HashMap<ViewId, Vec<PermissionRecord>>,
+  /// Authentication requests awaiting an answer, keyed by tab like
+  /// permissions. Unlike permissions this collection has no unbrokered
+  /// path: credentials are secrets and auto-filling them without asking
+  /// would be a security hole, so `permissions.brokered` deliberately
+  /// does not affect it.
+  authentications: HashMap<ViewId, Vec<PendingAuthentication>>,
   config: FeatureConfig,
 }
 
@@ -43,6 +52,103 @@ pub struct Tab {
   pub id: ViewId,
   pub url: String,
   pub title: String,
+  /// The load outcome recorded from validated engine events (ADR-0012
+  /// phase 1). Shells render this instead of inferring health from frame
+  /// presence, and a crashed tab is visible in broker state, not just in
+  /// logs. See [`LoadOutcome`].
+  pub load: LoadOutcome,
+  /// Media session state reported by the tab's content, if any: `None`
+  /// until the page sets `navigator.mediaSession` state or a media element
+  /// reports a title. See [`MediaState`].
+  pub media: Option<MediaState>,
+  /// Pending http retry from address-bar scheme inference: set when a
+  /// bare-host navigation (which loads https first) starts, consumed when
+  /// that load fails — see [`BrowserState::take_http_fallback`]. Dropped
+  /// with the tab; the resolution itself lives in [`crate::address`].
+  pub scheme_fallback: Option<String>,
+}
+
+/// The load outcome a tab has reached, as recorded in broker state
+/// (ADR-0012 phase 1). This is the policy-level result shells present;
+/// the protocol's [`LoadState`] is the wire event it is derived from.
+/// The mapping lives here because it is policy: shells forward validated
+/// events, they do not interpret them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadOutcome {
+  /// The load has started or is progressing; no outcome yet. A new tab
+  /// starts here: it is created with a URL to load, and the engine's
+  /// first event reports what happened.
+  Loading,
+  /// The load completed; the page is ready.
+  Ready,
+  /// The engine reported the load failed.
+  Failed,
+  /// The view's content crashed. The tab survives in broker state — the
+  /// session keeps running, and the user decides whether to close or
+  /// reopen it.
+  Crashed,
+}
+
+/// The media session state a tab's content last reported, accumulated from
+/// the protocol's media events (`Event::MediaMetadata`,
+/// `Event::MediaPlaybackState`). Metadata and playback state arrive as
+/// separate events and either can arrive first, so the fields fill
+/// independently. Shells present this; the broker only applies validated
+/// updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaState {
+  pub title: String,
+  pub artist: String,
+  pub album: String,
+  /// [`PlaybackState::None`] (the W3C "none": the page does not say) until
+  /// content reports otherwise.
+  pub playback: PlaybackState,
+}
+
+impl Default for MediaState {
+  fn default() -> Self {
+    Self {
+      title: String::new(),
+      artist: String::new(),
+      album: String::new(),
+      playback: PlaybackState::None,
+    }
+  }
+}
+
+/// The lifecycle state of one permission on one tab (ADR-0012 phase 2).
+/// There is no `NotRequested` variant: a permission with no record in the
+/// broker was never requested — or its request was denied, and denial
+/// leaves no trace — which is the same state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermissionState {
+  /// Content asked; the decision awaits the user (the prompt renders from
+  /// this state).
+  Requested,
+  /// The grant is recorded: either the user's `allow` decision or an
+  /// unbrokered session's direct record (the declared downgrade).
+  Granted,
+}
+
+/// One tab's record for one permission. Records live in creation order —
+/// a plain `Vec`, not a map — because both read views (grants and pending
+/// prompts) render in that order, and a tab holds at most one record per
+/// `Permission` variant.
+#[derive(Debug, Clone, Copy)]
+struct PermissionRecord {
+  permission: Permission,
+  state: PermissionState,
+}
+
+/// One authentication request a tab holds: credentials are awaited at this
+/// url (or its proxy), pending the user's answer. Unlike permission records
+/// there is no post-answer state — once the request is answered (credentials
+/// supplied) or cancelled, the record is gone; a fresh request for the same
+/// key arrives as a new event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAuthentication {
+  pub url: String,
+  pub for_proxy: bool,
 }
 
 impl BrowserState {
@@ -69,6 +175,9 @@ impl BrowserState {
         id,
         url,
         title: String::new(),
+        load: LoadOutcome::Loading,
+        media: None,
+        scheme_fallback: None,
       },
     );
     id
@@ -77,7 +186,7 @@ impl BrowserState {
   pub fn close_tab(&mut self, id: ViewId) {
     self.tabs.remove(&id);
     self.permissions.remove(&id);
-    self.pending.remove(&id);
+    self.authentications.remove(&id);
   }
 
   /// Read-only tab lookup. Shells render from this; they never mutate
@@ -103,329 +212,307 @@ impl BrowserState {
     self.tabs.contains_key(&id)
   }
 
+  /// Record the outcome of a validated load-state event (ADR-0012 phase
+  /// 1). The wire state maps to an outcome here, in the policy crate:
+  /// `Started` and `Progress` mean loading, `Complete` means ready,
+  /// `Failed` means failed.
+  ///
+  /// Returns `false` for an unknown tab: engine events are only ever
+  /// applied to views this broker issued. Validation usually drops
+  /// unknown-view events before the shells get here, so `false` is a
+  /// structural rejection — a tab closed in between, or a caller that
+  /// skipped validation — and the caller simply ignores it.
+  pub fn apply_load_state(&mut self, id: ViewId, state: LoadState) -> bool {
+    let Some(tab) = self.tabs.get_mut(&id) else {
+      return false;
+    };
+    tab.load = match state {
+      LoadState::Started | LoadState::Progress(_) => LoadOutcome::Loading,
+      LoadState::Complete => LoadOutcome::Ready,
+      LoadState::Failed => LoadOutcome::Failed,
+    };
+    true
+  }
+
+  /// Record that a tab's content crashed (ADR-0012 phase 1): the outcome
+  /// becomes [`LoadOutcome::Crashed`], but the tab itself survives — the
+  /// session keeps running and the user decides what to do next. Returns
+  /// `false` for an unknown tab, like [`BrowserState::apply_load_state`].
+  pub fn mark_crashed(&mut self, id: ViewId) -> bool {
+    let Some(tab) = self.tabs.get_mut(&id) else {
+      return false;
+    };
+    tab.load = LoadOutcome::Crashed;
+    true
+  }
+
+  /// Record or clear a tab's pending http fallback (address-bar scheme
+  /// inference). `Some(url)` arms the one-shot retry for the load the tab
+  /// is starting; `None` clears any pending fallback — callers set this
+  /// after every successful navigation so a retry inferred for one
+  /// address can never fire for a later one. Returns `false` for an
+  /// unknown tab.
+  pub fn set_scheme_fallback(&mut self, id: ViewId, url: Option<String>) -> bool {
+    let Some(tab) = self.tabs.get_mut(&id) else {
+      return false;
+    };
+    tab.scheme_fallback = url;
+    true
+  }
+
+  /// Consume a tab's pending http fallback so the caller can retry the
+  /// failed load over http. Taking is destructive: a fallback fires at
+  /// most once per navigation, so a failed retry cannot loop.
+  /// `network.https_only` is checked here, at fire time — enabling it
+  /// mid-session suppresses fallbacks armed before the toggle, and the
+  /// suppressed value is dropped rather than returned. Returns `None`
+  /// when nothing is pending or the feature is on.
+  pub fn take_http_fallback(&mut self, id: ViewId) -> Option<String> {
+    let pending = self.tabs.get_mut(&id)?.scheme_fallback.take()?;
+    if self.config.is_enabled(keys::HTTPS_ONLY) {
+      log::debug!("tab {id}: dropping pending http fallback (network.https_only is on)");
+      return None;
+    }
+    Some(pending)
+  }
+
   /// Permission broker: content can only *request*; the shell asks the user;
   /// only the broker records the grant, then notifies content.
   ///
-  /// Returns `false` for an unknown tab or a permission already held; the
-  /// tab itself is not created on demand, so content cannot mint grants
-  /// by naming a view id it has not been given.
+  /// Every (tab, permission) pair is one explicit state machine
+  /// (ADR-0012 phase 2): not requested (no record) → requested → granted.
+  /// This method is the *grant* transition: not requested → granted
+  /// records a new grant; requested → granted supersedes the pending
+  /// prompt — a held capability must not also sit in the decision queue.
   ///
-  /// When `permissions.brokered` is off, grants are recorded directly without
-  /// the brokered path. Disabling it is a deliberate security downgrade, not
-  /// a compatibility fix.
+  /// Returns `false` for an unknown tab or a permission already held, in
+  /// either mode — the return value reports whether a new grant was
+  /// recorded. The tab itself is not created on demand, so content cannot
+  /// mint grants by naming a view id it has not been given.
+  ///
+  /// The `permissions.brokered` toggle does not change this transition —
+  /// grants are recorded identically in either mode; it only changes log
+  /// verbosity (`log_grant` warns on downgrade). Disabling brokering is a
+  /// deliberate security downgrade, not a compatibility fix.
   pub fn grant_permission(&mut self, id: ViewId, permission: Permission) -> bool {
     if !self.tabs.contains_key(&id) {
       return false;
     }
-    if !self.config.is_enabled(BROKERED_PERMISSIONS_KEY) {
-      // Unbrokered: record the grant so callers still observe it, but
-      // flag the degraded posture. Log it: a silent downgrade of a
-      // security boundary must be visible in diagnostics.
-      log::warn!("granting {permission:?} to tab {id} without brokering (permissions.brokered is off)");
-      self.permissions.entry(id).or_default().push(permission);
-      return true;
-    }
-    let grants = self.permissions.entry(id).or_default();
-    if grants.contains(&permission) {
+    // One contract for both modes: a repeated grant of an already-held
+    // permission changes nothing and reports `false` even with brokering
+    // off, so callers never have to know which mode recorded the grant.
+    if self.record_state(id, permission) == Some(PermissionState::Granted) {
       return false;
     }
-    // Permission grants are sparse, security-relevant state transitions —
-    // worth one line each. Never log the requesting content's identity or
-    // any page data; the tab id and permission kind are enough.
-    log::info!("granting {permission:?} to tab {id}");
-    grants.push(permission);
+    self.log_grant(id, permission);
+    self.set_state(id, permission, PermissionState::Granted);
     true
   }
 
   pub fn has_permission(&self, id: ViewId, permission: &Permission) -> bool {
-    self.permissions.get(&id).is_some_and(|g| g.contains(permission))
+    self.record_state(id, *permission) == Some(PermissionState::Granted)
   }
 
-  /// Content has requested a permission. Brokered sessions record the
-  /// request as pending until the user decides (ADR-0006: neither content
-  /// nor a driver ever grants itself); unbrokered sessions — the declared
-  /// downgrade — record the grant directly, matching `grant_permission`.
+  /// The grants a tab holds, in the order the tab's permission records were
+  /// created (request or grant). Shells and diagnostics read this; only the
+  /// broker writes it.
+  pub fn held_permissions(&self, id: ViewId) -> impl Iterator<Item = &Permission> {
+    // `Option::into_iter().flatten()` yields the records or nothing — one
+    // iterator type for both cases, unlike a match over two iterator kinds.
+    self
+      .permissions
+      .get(&id)
+      .into_iter()
+      .flatten()
+      .filter(|record| record.state == PermissionState::Granted)
+      .map(|record| &record.permission)
+  }
+
+  /// Content has requested a permission. Brokered sessions take the
+  /// *request* transition — not requested → requested — until the user
+  /// decides (ADR-0006: neither content nor a driver ever grants itself);
+  /// unbrokered sessions — the declared downgrade — take the grant
+  /// transition directly, matching `grant_permission`. An unbrokered grant
+  /// also supersedes a request recorded before the toggle, so a decision
+  /// on that stale prompt reports as stale instead of touching a
+  /// capability already held.
   ///
-  /// Returns `false` for an unknown tab: content cannot mint pending state
+  /// Returns `false` for an unknown tab: content cannot mint request state
   /// by naming a view id it was not given. A request that is already
-  /// pending or already granted is accepted without a second prompt.
+  /// requested or already granted is accepted without a second prompt.
   pub fn request_permission(&mut self, id: ViewId, permission: Permission) -> bool {
     if !self.tabs.contains_key(&id) {
       return false;
     }
     if !self.config.is_enabled(BROKERED_PERMISSIONS_KEY) {
-      log::warn!("granting {permission:?} to tab {id} without brokering (permissions.brokered is off)");
-      self.permissions.entry(id).or_default().push(permission);
+      // The declared downgrade records the grant directly. The warning is
+      // unconditional — a silent downgrade of a security boundary must stay
+      // visible in diagnostics — and the grant supersedes any request
+      // recorded before the toggle: brokering may have been on when it
+      // arrived, and leaving that record would let a decision on the stale
+      // prompt revoke (or re-grant) state that is no longer pending.
+      self.log_grant(id, permission);
+      if self.record_state(id, permission) != Some(PermissionState::Granted) {
+        self.set_state(id, permission, PermissionState::Granted);
+      }
       return true;
     }
-    if self
-      .permissions
-      .get(&id)
-      .is_some_and(|grants| grants.contains(&permission))
-    {
-      return true; // already held: nothing to ask
+    // Already held: nothing to ask — no prompt for a granted capability.
+    if self.record_state(id, permission) == Some(PermissionState::Granted) {
+      return true;
     }
-    let pending = self.pending.entry(id).or_default();
-    if !pending.contains(&permission) {
-      pending.push(permission);
-    }
+    // Not requested → requested prompts; an already-requested record is
+    // overwritten in place, so a repeat request never re-prompts nor
+    // accumulates duplicates.
+    self.set_state(id, permission, PermissionState::Requested);
     true
   }
 
   /// Permissions requested for a tab but not yet decided, in arrival
   /// order. Shells render the user prompt from this.
   pub fn pending_permissions(&self, id: ViewId) -> impl Iterator<Item = &Permission> {
-    match self.pending.get(&id) {
-      Some(pending) => pending.iter(),
-      None => [].iter(),
-    }
+    self
+      .permissions
+      .get(&id)
+      .into_iter()
+      .flatten()
+      .filter(|record| record.state == PermissionState::Requested)
+      .map(|record| &record.permission)
   }
 
-  /// The user decided a pending request. `allow` records the grant through
-  /// the brokered path; denial only clears the request. Returns `false`
-  /// when nothing was pending (stale prompt, already decided, or an
-  /// unknown view) — a decision is only meaningful for a live request.
+  /// The user decided a requested permission: the *decision* transitions.
+  /// `allow` takes requested → granted through the brokered record path;
+  /// denial removes the record entirely — denial leaves no trace
+  /// (ADR-0012), so the permission can be requested again and re-prompts.
+  /// Returns `false` when nothing was live to decide (never requested,
+  /// already granted, or an unknown view) — a decision is only meaningful
+  /// for a live request.
   pub fn resolve_permission(&mut self, id: ViewId, permission: Permission, allow: bool) -> bool {
-    let Some(pending) = self.pending.get_mut(&id) else {
+    if self.record_state(id, permission) != Some(PermissionState::Requested) {
       return false;
-    };
-    if !pending.contains(&permission) {
-      return false;
-    }
-    pending.retain(|p| *p != permission);
-    if pending.is_empty() {
-      self.pending.remove(&id);
     }
     if allow {
-      self.grant_permission(id, permission);
+      self.log_grant(id, permission);
+      self.set_state(id, permission, PermissionState::Granted);
+    } else {
+      self.remove_record(id, permission);
     }
     true
   }
+
+  /// The lifecycle state of one (tab, permission) pair: `None` when the
+  /// tab has no record — never requested, or denied away (denial leaves no
+  /// trace).
+  fn record_state(&self, id: ViewId, permission: Permission) -> Option<PermissionState> {
+    self
+      .permissions
+      .get(&id)
+      .and_then(|records| records.iter().find(|record| record.permission == permission))
+      .map(|record| record.state)
+  }
+
+  /// Set the (tab, permission) record's state, creating the record when the
+  /// tab has none yet and keeping its place when it exists. Callers have
+  /// established the tab exists and checked the transition's
+  /// preconditions.
+  fn set_state(&mut self, id: ViewId, permission: Permission, state: PermissionState) {
+    let records = self.permissions.entry(id).or_default();
+    match records.iter_mut().find(|record| record.permission == permission) {
+      Some(record) => record.state = state,
+      None => records.push(PermissionRecord { permission, state }),
+    }
+  }
+
+  /// Remove one permission's record from a tab, dropping the tab's entry
+  /// entirely when no records remain.
+  fn remove_record(&mut self, id: ViewId, permission: Permission) {
+    let empty = match self.permissions.get_mut(&id) {
+      Some(records) => {
+        records.retain(|record| record.permission != permission);
+        records.is_empty()
+      }
+      None => false,
+    };
+    if empty {
+      self.permissions.remove(&id);
+    }
+  }
+
+  /// Log a grant being recorded, flagging the degraded posture when
+  /// brokering is off. Never log the requesting content's identity or any
+  /// page data; the tab id and permission kind are enough — grants are
+  /// sparse, security-relevant state transitions, worth one line each.
+  fn log_grant(&self, id: ViewId, permission: Permission) {
+    if !self.config.is_enabled(BROKERED_PERMISSIONS_KEY) {
+      // A silent downgrade of a security boundary must be visible.
+      log::warn!("granting {permission:?} to tab {id} without brokering (permissions.brokered is off)");
+    } else {
+      log::info!("granting {permission:?} to tab {id}");
+    }
+  }
+
+  /// Content needs credentials for HTTP authentication. Unlike permissions
+  /// this always brokers: `permissions.brokered` is deliberately absent —
+  /// auto-filling credentials without asking would be a security hole, so
+  /// there is no unbrokered path for secrets. Returns `false` for an
+  /// unknown tab (content cannot mint request state by naming a view id it
+  /// was not given); a repeat request for the same (url, proxy) pair is
+  /// accepted without a second prompt — one answer responds to every held
+  /// request under that key.
+  pub fn request_authentication(&mut self, id: ViewId, url: String, for_proxy: bool) -> bool {
+    if !self.tabs.contains_key(&id) {
+      return false;
+    }
+    let pending = self.authentications.entry(id).or_default();
+    if !pending
+      .iter()
+      .any(|record| record.url == url && record.for_proxy == for_proxy)
+    {
+      pending.push(PendingAuthentication { url, for_proxy });
+    }
+    true
+  }
+
+  /// Authentication requests awaiting an answer for a tab, in arrival
+  /// order. Shells number the prompts from this (position + 1); each
+  /// record's url is what [`Self::resolve_authentication`] answers with.
+  pub fn pending_authentications(&self, id: ViewId) -> impl Iterator<Item = &PendingAuthentication> {
+    self.authentications.get(&id).into_iter().flatten()
+  }
+
+  /// The user answered a held authentication request: supplying credentials
+  /// or cancelling both remove the record — there is no post-answer state.
+  /// Returns `false` when nothing was live to answer (stale url, wrong
+  /// proxy flag, or an unknown view) — an answer is only meaningful for a
+  /// live request.
+  pub fn resolve_authentication(&mut self, id: ViewId, url: &str, for_proxy: bool) -> bool {
+    let removed = match self.authentications.get_mut(&id) {
+      Some(records) => {
+        let count = records.len();
+        records.retain(|pending| pending.url != url || pending.for_proxy != for_proxy);
+        records.len() != count
+      }
+      None => false,
+    };
+    if removed {
+      // Drop the tab's entry when nothing is pending any more; the borrow
+      // above has ended, so removing here is sound.
+      let empty = self.authentications.get(&id).is_some_and(|records| records.is_empty());
+      if empty {
+        self.authentications.remove(&id);
+      }
+    }
+    removed
+  }
 }
+
+// ADR-0013 deductive proofs for the permission FSM. Compiled only by
+// `cargo verus verify`, which sets cfg(verus_only); rustfmt::skip because
+// the spec syntax (@, ==>) breaks rustfmt's lexer.
+#[cfg(verus_only)]
+#[rustfmt::skip]
+mod proofs;
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
-mod tests {
-  use super::*;
-  use browser_config::FeatureConfig;
-
-  #[test]
-  fn grants_are_idempotent_and_scoped_per_tab() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    let b = state.new_tab("https://b.example".into());
-    assert!(state.grant_permission(a, Permission::Geolocation));
-    assert!(!state.grant_permission(a, Permission::Geolocation));
-    assert!(!state.has_permission(b, &Permission::Geolocation));
-  }
-
-  #[test]
-  fn cannot_grant_to_an_unknown_tab() {
-    let mut state = BrowserState::default();
-    assert!(!state.grant_permission(404, Permission::Camera));
-    assert!(!state.has_permission(404, &Permission::Camera));
-  }
-
-  #[test]
-  fn closing_a_tab_revokes_its_grants() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    state.grant_permission(a, Permission::Microphone);
-    state.close_tab(a);
-    assert!(!state.has_tab(a));
-    assert!(!state.has_permission(a, &Permission::Microphone));
-  }
-
-  #[test]
-  fn distinct_permissions_coexist_on_one_tab() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    assert!(state.grant_permission(a, Permission::Camera));
-    assert!(state.grant_permission(a, Permission::Microphone));
-    assert!(state.has_permission(a, &Permission::Camera));
-    assert!(state.has_permission(a, &Permission::Microphone));
-  }
-
-  /// Brokered grants are idempotent; the unbrokered path is not, which is
-  /// exactly the regression a user opts into when they disable it.
-  #[test]
-  fn disabling_brokered_permissions_allows_duplicate_grants() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-
-    assert!(state.config().is_enabled(BROKERED_PERMISSIONS_KEY));
-    assert!(state.grant_permission(a, Permission::Camera));
-    assert!(!state.grant_permission(a, Permission::Camera));
-
-    state.config_mut().set(BROKERED_PERMISSIONS_KEY, false);
-    assert!(state.grant_permission(a, Permission::Camera));
-  }
-
-  /// Even with brokering off, an unknown tab must not become grantable.
-  #[test]
-  fn disabling_brokered_permissions_does_not_create_tabs() {
-    let mut state = BrowserState::default();
-    state.config_mut().set(BROKERED_PERMISSIONS_KEY, false);
-    assert!(!state.grant_permission(404, Permission::Camera));
-  }
-
-  #[test]
-  fn new_constructs_an_empty_state() {
-    let state = BrowserState::new();
-    assert!(!state.has_tab(0));
-    assert_eq!(state.config(), &FeatureConfig::with_defaults());
-  }
-
-  #[test]
-  fn tab_mut_edits_in_place_and_reports_unknown_ids() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-
-    {
-      let tab = state.tab_mut(a).expect("tab present");
-      tab.title = "A".into();
-      tab.url = "https://a.example/final".into();
-    }
-    let tab = state.tab(a).expect("tab present");
-    assert_eq!(tab.title, "A");
-    assert_eq!(tab.url, "https://a.example/final");
-    assert!(state.tab_mut(999).is_none());
-  }
-
-  /// The exhaustion path fails loudly rather than wrapping into a reused id.
-  #[test]
-  #[should_panic(expected = "ViewId space exhausted")]
-  fn id_exhaustion_panics_instead_of_wrapping() {
-    alloc_view_id(ViewId::MAX);
-  }
-
-  /// Ids must never be reused: a recycled id would let a new tab inherit
-  /// another tab's permissions.
-  #[test]
-  fn view_ids_are_never_reused() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    let b = state.new_tab("https://b.example".into());
-    assert_ne!(a, b);
-
-    state.close_tab(a);
-    let c = state.new_tab("https://c.example".into());
-    assert_ne!(c, a, "id {a} was recycled");
-    assert_ne!(c, b);
-  }
-
-  #[test]
-  fn closing_an_unknown_tab_is_a_no_op() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    state.close_tab(999);
-    assert!(state.has_tab(a));
-  }
-
-  #[test]
-  fn has_permission_is_false_for_tabs_without_grants() {
-    let state = BrowserState::default();
-    assert!(!state.has_permission(0, &Permission::Camera));
-  }
-
-  /// A request is not a grant: brokered sessions hold it pending until
-  /// the user decides (ADR-0006).
-  #[test]
-  fn requests_become_pending_without_granting() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    assert!(state.request_permission(a, Permission::Camera));
-    assert!(!state.has_permission(a, &Permission::Camera));
-    assert_eq!(
-      state.pending_permissions(a).copied().collect::<Vec<_>>(),
-      vec![Permission::Camera]
-    );
-  }
-
-  #[test]
-  fn repeated_requests_do_not_duplicate_pending() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    assert!(state.request_permission(a, Permission::Camera));
-    assert!(state.request_permission(a, Permission::Camera));
-    assert_eq!(state.pending_permissions(a).count(), 1);
-  }
-
-  #[test]
-  fn requests_for_unknown_tabs_are_refused() {
-    let mut state = BrowserState::default();
-    assert!(!state.request_permission(404, Permission::Camera));
-  }
-
-  #[test]
-  fn requests_are_skipped_when_already_granted() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    assert!(state.grant_permission(a, Permission::Camera));
-    assert!(state.request_permission(a, Permission::Camera));
-    assert_eq!(state.pending_permissions(a).count(), 0, "no prompt for a held grant");
-  }
-
-  /// Both branches of `permissions.brokered`: brokered requests wait for
-  /// the user; unbrokered (the declared downgrade) grants directly.
-  #[test]
-  fn unbrokered_requests_grant_directly() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    state.config_mut().set(BROKERED_PERMISSIONS_KEY, false);
-    assert!(state.request_permission(a, Permission::Camera));
-    assert!(state.has_permission(a, &Permission::Camera));
-    assert_eq!(state.pending_permissions(a).count(), 0);
-  }
-
-  #[test]
-  fn resolving_allow_grants_and_clears_pending() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    state.request_permission(a, Permission::Camera);
-    assert!(state.resolve_permission(a, Permission::Camera, true));
-    assert!(state.has_permission(a, &Permission::Camera));
-    assert_eq!(state.pending_permissions(a).count(), 0);
-  }
-
-  #[test]
-  fn resolving_deny_clears_pending_without_granting() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    state.request_permission(a, Permission::Camera);
-    assert!(state.resolve_permission(a, Permission::Camera, false));
-    assert!(!state.has_permission(a, &Permission::Camera));
-    assert_eq!(state.pending_permissions(a).count(), 0);
-  }
-
-  #[test]
-  fn resolving_without_a_pending_request_is_false() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    assert!(!state.resolve_permission(a, Permission::Camera, true));
-    assert!(!state.resolve_permission(404, Permission::Camera, true));
-    assert!(!state.has_permission(a, &Permission::Camera));
-  }
-
-  #[test]
-  fn multiple_pending_requests_resolve_independently() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    state.request_permission(a, Permission::Camera);
-    state.request_permission(a, Permission::Microphone);
-    assert!(state.resolve_permission(a, Permission::Camera, true));
-    assert_eq!(
-      state.pending_permissions(a).copied().collect::<Vec<_>>(),
-      vec![Permission::Microphone]
-    );
-  }
-
-  #[test]
-  fn closing_a_tab_drops_its_pending_requests() {
-    let mut state = BrowserState::default();
-    let a = state.new_tab("https://a.example".into());
-    state.request_permission(a, Permission::Camera);
-    state.close_tab(a);
-    assert_eq!(state.pending_permissions(a).count(), 0);
-  }
-}
+mod tests;

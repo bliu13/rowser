@@ -34,10 +34,16 @@ engine:
       - any-glob-to-any-file:
           - "crates/browser-engine-servo/**"
 
+frames:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-frames/**"
+
 shell:
   - changed-files:
       - any-glob-to-any-file:
           - "crates/shell-iced/**"
+          - "crates/shell-cli/**"
 
 config:
   - changed-files:

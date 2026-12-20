@@ -21,6 +21,12 @@
 //! - Automation is a declared capability (`automation.enabled`, default
 //!   off); a session that runs the server declares it on, so the reported
 //!   posture always reflects what is running.
+//! - Driver-supplied URLs are not trusted either: `LoadUrl` goes through
+//!   the same fail-closed navigable-URL check (bounded length, absolute
+//!   http/https only) as every other URL surface in the workspace. A
+//!   refused load is logged and dropped like any unserviced command -
+//!   the message carries no error channel - and the URL itself is never
+//!   echoed into the log.
 //! - The server thread panics on bind failure (upstream behaviour): in a
 //!   debug build the process survives — its channel drops, [`drain`] notices
 //!   the disconnect and stops — but release builds set `panic = "abort"`, so
@@ -39,9 +45,21 @@
 //!   session has no window manager, so window rects answer with the view's
 //!   surface rect at scale factor 1, and `MaximizeWebView` answers with the
 //!   current rect.
-//! - Commands for unknown views are logged and dropped: the message types
-//!   carry no error channel, so the driver sees its own timeout (the same
-//!   observable behaviour Servo's servoshell has).
+//! - Most commands for unknown views are logged and dropped — their message
+//!   types carry no error channel, so the driver sees its own timeout (the
+//!   same observable behaviour Servo's servoshell has). The two that carry
+//!   a sender answer explicitly: `TakeScreenshot` reports
+//!   `WebViewDoesNotExist`, and `CloseWebView` reports success because its
+//!   postcondition already holds.
+//!
+//! Testing: every dispatch path here routes through a constructed engine
+//! runtime and its view surfaces — this module is the FFI seam, with no pure
+//! core to unit-test in isolation. What is covered without booting the
+//! engine: `--webdriver-port` handling on builds without the `servo`
+//! feature, where browser-entry's headless smoke test runs the binary as a
+//! subprocess and requires exit 2 plus a pointer at the feature. With the
+//! server running, driver-visible outcomes are the ones documented above,
+//! deliberate gaps included.
 
 use super::servo_adapter::{EngineDelegate, ViewSurface, remove_view};
 use browser_protocol::{MAX_DIMENSION, ViewId};
@@ -167,8 +185,19 @@ fn dispatch(
     }
 
     WebDriverCommandMsg::LoadUrl(webview_id, url) => match surface_for(id_by_view, views, webview_id) {
-      Some(surface) => surface.webview.load(url),
       None => log::warn!("driver tried to load into unknown webview {webview_id:?}"),
+      Some(surface) => {
+        // The broker path validates URLs at the shells before a command
+        // is ever sent; this seam arrives from the network instead, so
+        // it applies the same check here rather than trusting the driver.
+        // A refusal follows the module's documented pattern for commands
+        // it will not service: log, drop, let the driver time out.
+        if browser_sandbox::validate_navigable_url(url.as_str()) {
+          surface.webview.load(url);
+        } else {
+          log::warn!("driver tried to load a refused URL into webview {webview_id:?}");
+        }
+      }
     },
     WebDriverCommandMsg::Refresh(webview_id) => match surface_for(id_by_view, views, webview_id) {
       Some(surface) => surface.webview.reload(),

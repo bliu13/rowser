@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<!-- Render fixture: static layout geometry. tests/servo_render_fixtures.rs
+    asserts the interior of each box is its stated colour at the stated
+    offset; keep that region table in sync when editing the CSS. -->
+<html>
+  <head>
+    <title>layout fixture</title>
+    <style>
+      html, body { margin: 0; padding: 0; }
+      .box { position: absolute; }
+      #red { left: 0; top: 0; width: 120px; height: 60px; background: #ff0000; }
+      #green { left: 120px; top: 0; width: 60px; height: 60px; background: #00ff00; }
+      #blue { left: 0; top: 60px; width: 120px; height: 40px; background: #0000ff; }
+    </style>
+  </head>
+  <body>
+    <div id="red" class="box"></div>
+    <div id="green" class="box"></div>
+    <div id="blue" class="box"></div>
+  </body>
+</html>

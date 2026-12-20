@@ -30,10 +30,13 @@ unmaintained = "all"
 unsound = "all"
 ignore = [
   # ttf-parser is unmaintained and there is no safe upgrade: it reaches us
-  # only transitively through iced (iced -> cosmic-text -> fontdb ->
-  # ttf-parser), whose font stack we do not control. The suggested
-  # alternative (skrifa) is not used by iced. Revisit when iced replaces
-  # or drops the ttf-parser chain. See the header note on exceptions.
+  # through font stacks we do not control - iced's text stack (cosmic-text
+  # -> fontdb), winit's Wayland stack (sctk-adwaita -> ab_glyph ->
+  # owned_ttf_parser), and Servo's SVG path (resvg -> usvg -> fontdb). The
+  # ecosystem already uses the suggested alternative elsewhere (cosmic-text
+  # itself depends on skrifa), but fontdb - the link that actually needs
+  # ttf-parser here - still parses with it. Revisit when those upstream
+  # stacks drop ttf-parser. See the header note on exceptions.
   "RUSTSEC-2026-0192",
 ]
 
@@ -58,6 +61,18 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
+
+# target-lexicon is licensed "Apache-2.0 WITH LLVM-exception", which the
+# plain "Apache-2.0" allow entry above does not match (exceptions produce a
+# distinct expression). It reaches us only through the opt-in media feature:
+# media -> servo/media-gstreamer -> glib/gstreamer -sys crates ->
+# system-deps -> cfg-expr -> target-lexicon. The combination is permissive
+# (the same one rustc itself uses) and upstream of crates we control. Revisit
+# if the glib stack drops cfg-expr/target-lexicon, or if cargo-deny stops
+# reaching the crate (unused exceptions only warn, so this stays safe).
+[[licenses.exceptions]]
+crate = "target-lexicon"
+allow = ["Apache-2.0 WITH LLVM-exception"]
 
 [bans]
 # One version of each crate in the tree; multiple versions usually mean a

@@ -2,12 +2,13 @@
 //! engine (which produces frames) and the shell (which displays them).
 //!
 //! The engine paints a view into its rendering context, reads the pixels
-//! out (`read_to_image`), and `put`s them here under a unique name; it then
-//! sends the shell an `Event::FrameReady` carrying only that name. The shell
-//! `get`s the pixels back out. This keeps raw pixel data out of the protocol
-//! channel (which carries names and sizes only) and out of the broker's
-//! state (which tracks tabs, not pixels) — the store is the single place
-//! frame bytes live, shared in-process between the two sides of the seam.
+//! out (`read_to_image`), and `put`s them here under the view's stable
+//! name; it then sends the shell an `Event::FrameReady` carrying only that
+//! name. The shell `get`s the pixels back out. This keeps raw pixel data
+//! out of the protocol channel (which carries names and sizes only) and
+//! out of the broker's state (which tracks tabs, not pixels) — the store
+//! is the single place frame bytes live, shared in-process between the
+//! two sides of the seam.
 //!
 //! Why not shared memory / GPU handles? That is the eventual zero-copy
 //! design (a `FrameHandle` over DMA-BUF / IOSurface / DXGI); the name-keyed
@@ -17,10 +18,11 @@
 //!
 //! Threading: every operation is `Send + Sync` (the mutex serializes access)
 //! because the engine writes from its worker thread while the shell reads
-//! from the UI thread. Names are owned by the engine and are unique per
-//! frame; the store never evicts on its own — the engine removes a view's
-//! previous frame before inserting the next, which is what bounds memory to
-//! roughly one frame per live view.
+//! from the UI thread. Names are owned by the engine and stable per view:
+//! a repaint replaces the view's entry in place (latest wins), so a late
+//! consumer always resolves to the newest pixels, and `remove` runs when a
+//! view closes — which is what bounds memory to roughly one frame, plus an
+//! icon entry when the view has one, per live view.
 //!
 //! Frames cross the seam by share, not copy: pixel buffers are refcounted
 //! ([`bytes::Bytes`]), so the engine's store entry, the shell's read cache
@@ -110,74 +112,27 @@ pub fn get(name: &str) -> Option<Frame> {
 }
 
 /// Remove a stored frame by name, freeing its pixels. Returns whether a
-/// frame was actually removed. The engine calls this before putting a view's
-/// next frame, which is what keeps the store at one frame per live view.
+/// frame was actually removed. The engine calls this when a view closes;
+/// in-place replacement on repaint is what otherwise keeps the store at one
+/// frame — and at most one icon — per live view.
 pub fn remove(name: &str) -> bool {
   lock_store().remove(name).is_some()
+}
+
+/// List the names currently held in the store, sorted. A diagnostic aid
+/// for the frame seam: when a `FrameReady` names a frame the store does
+/// not hold, this is what an operator inspects to see what it does hold.
+/// The listing is bounded by live views (a frame each, plus an icon where
+/// the view has one) and carries only internal store names (`frame-*`,
+/// `favicon-*`), never page content.
+pub fn stored_names() -> Vec<String> {
+  let mut names: Vec<String> = lock_store().keys().cloned().collect();
+  names.sort();
+  names
 }
 
 #[cfg(test)]
 // Tests may expect(): a panic there is the failure signal, not a crash in
 // shipped code (repo pattern; the workspace lint stays on for lib code).
 #[allow(clippy::expect_used)]
-mod tests {
-  use super::*;
-
-  // The store is process-wide, so tests use unique names to avoid
-  // interfering with each other (and with a real engine sharing the
-  // process).
-
-  fn put_valid(name: &str, w: u32, h: u32) -> bool {
-    put(name, w, h, vec![0xAA; (w as usize) * (h as usize) * 4])
-  }
-
-  #[test]
-  fn put_then_get_roundtrips() {
-    assert!(put_valid("roundtrip", 2, 3));
-    let frame = get("roundtrip").expect("stored frame");
-    assert_eq!(frame.width, 2);
-    assert_eq!(frame.height, 3);
-    assert_eq!(frame.pixels.len(), 24);
-    assert!(frame.pixels.iter().all(|&b| b == 0xAA));
-  }
-
-  #[test]
-  fn get_of_missing_name_is_none() {
-    assert!(get("never-stored-name").is_none());
-  }
-
-  #[test]
-  fn put_rejects_mismatched_pixel_length() {
-    // 2x3 needs 24 bytes; give it 23.
-    assert!(!put("bad", 2, 3, vec![0u8; 23]));
-    assert!(get("bad").is_none(), "a rejected frame must not be stored");
-  }
-
-  #[test]
-  fn put_replaces_an_existing_frame() {
-    assert!(put_valid("replace", 1, 1));
-    let first = get("replace").expect("stored frame");
-    assert!(put("replace", 1, 1, vec![0xBB; 4]));
-    let second = get("replace").expect("stored frame");
-    assert_ne!(first.pixels, second.pixels);
-  }
-
-  #[test]
-  fn remove_frees_the_frame() {
-    assert!(put_valid("removable", 1, 1));
-    assert!(remove("removable"));
-    assert!(get("removable").is_none());
-    // Removing a name that is gone is a no-op, not a panic.
-    assert!(!remove("removable"));
-  }
-
-  #[test]
-  fn expected_size_matches_pixels() {
-    let frame = Frame {
-      width: 4,
-      height: 2,
-      pixels: Bytes::from(vec![0u8; 32]),
-    };
-    assert_eq!(frame.expected_size(), 32);
-  }
-}
+mod tests;

@@ -48,6 +48,14 @@ env:
   # Upstream publishes no checksum sidecar for cargo-llvm-cov, so the digest
   # is pinned here. Bump together with the version above.
   CARGO_LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
+  # Verus powers the deductive-proof tier (ADR-0013). Its releases are
+  # date-stamped and tagged `release/<version>`, not `v<version>`; the asset
+  # URL below follows that convention. The digest is pinned here so the
+  # archive is verified rather than trusted. The vstd version in
+  # crates/browser-core/Cargo.toml pairs with this release — bump them
+  # together.
+  VERUS_VERSION: 0.2026.12.13.c2ee748
+  VERUS_SHA256: 89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865
 
 # One run per branch/PR; cancel old runs when a new commit lands.
 concurrency:
@@ -74,9 +82,11 @@ jobs:
   #
   # Note on required checks: a job skipped by `if:` (or a run skipped by
   # the `paths` filter) does not satisfy a branch-protection requirement —
-  # the check stays pending/skipped and blocks merges. No protection is
-  # configured today; if it is added, require this job (or a dedicated
-  # gate), not the gated ones.
+  # the check stays pending/skipped and blocks merges. The active default
+  # ruleset does gate merges (code scanning/coverage/quality, required
+  # signatures, linear history, non-fast-forward), but its list of
+  # required status checks is empty; if one is added, require this job
+  # (or a dedicated gate), not the gated ones.
   changes:
     name: Detect changed paths
     runs-on: ubuntu-latest
@@ -341,8 +351,9 @@ jobs:
   #
   # Note on what this job proves: it verifies the crates *compile* for each
   # target, not that they behave correctly there. In particular the Windows
-  # rows only exercise the `Unsupported` platform fallback (no AppContainer
-  # implementation exists yet), and the BSD/Redox rows likewise report no
+  # rows exercise a dedicated Windows module that truthfully reports no
+  # containment (AppContainer is not driven, and Servo has no Windows
+  # content-process profile), and the BSD/Redox rows likewise report no
   # sandbox primitive. A green Windows cell means "builds", never "confined".
   cross-targets:
     name: Cross targets (${{ matrix.target }})
@@ -410,7 +421,13 @@ jobs:
 
       # shell: bash is explicit because Windows runners default to PowerShell,
       # which cannot parse this loop. Every runner image ships Git Bash.
-      - name: Build all crates
+      #
+      # Library crates only, mirroring scripts/check-targets.sh: linking a
+      # binary needs a cross-linker and target libc that the runners lack for
+      # these targets. browser-frames rides along transitively (shell-iced
+      # depends on it); the bin crates shell-cli and browser-entry are built
+      # and exercised by host-checks' `cargo test --workspace` instead.
+      - name: Build library crates
         shell: bash
         run: |
           failed=0
@@ -459,3 +476,60 @@ jobs:
       # Invoked as the binary, not `cargo deny`: that keeps the job independent
       # of a toolchain being on PATH.
       - run: ./cargo-deny-${{ env.CARGO_DENY_VERSION }}-x86_64-unknown-linux-musl/cargo-deny check
+
+  proofs:
+    name: Deductive proofs (Verus)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Read-only job: don't persist the token in the checkout's git
+          # config, so nothing run by later steps can reuse it.
+          persist-credentials: false
+
+      # Verus verifies against the ambient rustc — its archive ships no
+      # toolchain of its own — so the pinned Rust is installed like every
+      # other Rust job's.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      # Distinct cache key: this job builds with the `proofs` feature, so
+      # its artifacts (vstd and Verus's own libraries) differ from
+      # host-checks'. Separate keys keep the two jobs from racing to save
+      # the same cache entry. The first run compiles vstd from source; the
+      # cache carries that forward.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: proofs
+
+      # Published binary rather than a source build, like cargo-deny above;
+      # the archive is digest-verified before use. Where cargo-verus lands
+      # inside the archive is resolved at runtime rather than assumed, so
+      # the job survives upstream repackaging between releases.
+      - name: Install Verus
+        run: |
+          base="https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}"
+          asset="verus-${VERUS_VERSION}-x86-linux.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            "${base}/${asset}" --output "${asset}"
+          echo "${VERUS_SHA256}  ${asset}" | sha256sum --check
+          unzip -q "${asset}" -d verus-dist
+          cargo_verus="$(find "$PWD/verus-dist" -type f -name cargo-verus)"
+          if [ -z "${cargo_verus}" ]; then
+            echo "cargo-verus not found inside ${asset}" >&2
+            exit 1
+          fi
+          dirname "${cargo_verus}" >> "$GITHUB_PATH"
+
+      # Two result lines must follow: vstd's own library proofs, then
+      # browser-core's (the permission-FSM specs in src/proofs.rs). Both
+      # must report zero errors; --multiple-errors lists every failure at
+      # once when a run goes red.
+      - name: Verify
+        run: cargo verus verify -p browser-core --features proofs --locked -- --multiple-errors 40

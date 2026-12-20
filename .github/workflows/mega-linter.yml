@@ -45,9 +45,9 @@ jobs:
           persist-credentials: false
 
       # The documentation flavor is a superset of everything .mega-linter.yml
-      # enables (shell, actionlint, yamllint, markdownlint, jsonlint,
-      # editorconfig-checker, cspell). It pulls a smaller image than the full
-      # one, which is what makes the job start faster.
+      # enables (shellcheck/shfmt, actionlint, zizmor, yamllint, markdownlint,
+      # jsonlint, editorconfig-checker, cspell, lychee). It pulls a smaller
+      # image than the full one, which is what makes the job start faster.
       - name: MegaLinter
         uses: oxsecurity/megalinter/flavors/documentation@f2fe8c1cba37091848df3e524066c8c23ef353ed # v10.2.0
         env:

@@ -10,8 +10,8 @@ channel beside the security architecture. Three forces shape the answer:
 
 1. **One contract already exists.** ADR-0001/0005 established
     `browser-protocol` as the single typed seam between shell, broker, and
-    engine; `headless_smoke` already drives the full stack through injected
-    channels. A second control surface (a bespoke RPC layer, or an
+    engine, and that seam is already driven through injected channels in CI
+    without a display. A second control surface (a bespoke RPC layer, or an
     LLM-specific API) would be a new hostile-input boundary with no
     validation story.
 2. **The engine already ships a WebDriver server.** Servo's published tree
@@ -41,11 +41,14 @@ channel beside the security architecture. Three forces shape the answer:
   capture. Fire-and-forget actions (open, navigate, input) stay as plain
   `Command`s through the same seam. No parallel RPC protocol is created.
 - **A request carries its own reply channel.** A `Request` variant that needs
-  an answer takes a oneshot sender for its response — the same shape Servo's
-  embedder uses (`WebDriverCommandMsg::TakeScreenshot(webview_id, rect,
-  Sender<Result<...>>)`; every responding command carries a
-  `GenericOneshotSender`). The channel _is_ the correlation: no second
-  control surface, no request-id bookkeeping, and one shape that works
+  an answer takes a sender for a channel dedicated to that request's response
+  (unbounded crossbeam today; the broker answers exactly once). Servo's
+  embedder uses the same shape for screenshots —
+  `WebDriverCommandMsg::TakeScreenshot(webview_id, rect, Sender<Result<...>>)`
+  is a plain crossbeam sender, built by the WebDriver server with
+  `crossbeam_channel::unbounded()` — while other responding commands carry a
+  cross-process `GenericOneshotSender`. The channel _is_ the correlation: no
+  second control surface, no request-id bookkeeping, and one shape that works
   unchanged across threads and processes.
 - **Outcomes are distinct values, never an absence.** A request that cannot
   be served reports why — `Reply::Refused` (gate off or unknown view) versus
@@ -69,7 +72,7 @@ channel beside the security architecture. Three forces shape the answer:
 - **CDP-style control is explicitly deferred** to the Servo adapter
   milestone, when rendering, DOM access, and network interception exist to
   justify a surface. Deciding CDP's shape before rendering exists would be
-  speculative (same reasoning as ADR-0005's related section).
+  speculative.
 - **No bespoke, LLM-only API.** An LLM-driven browser is a driver like any
   other: it speaks WebDriver (or the typed seam) and is governed by the
   same capabilities. Anything else doubles the attack surface for no
@@ -90,11 +93,43 @@ channel beside the security architecture. Three forces shape the answer:
   descriptor of the frame the engine last announced for that view, and
   consumes it, so a capture describes exactly one frame.
 
+### Script injection: one gated seam
+
+Rendering and frame delivery have landed, so the DOM-access slice this
+record deferred is decided now — as one capability on the existing seam,
+not as CDP:
+
+- **Arbitrary JavaScript is a driver capability, gated like the rest of
+  automation.** The engine embedder API (`WebView::evaluate_javascript`)
+  is exposed only as a driver-facing request behind `automation.enabled`:
+  gate off means refusal, never silent acceptance. The request rides the
+  `Request` family and carries its own reply channel, so results travel
+  back the way every answered request does, and outcomes stay distinct
+  values — `Refused` for gate off or unknown view.
+- **Injection results cross the seam like any other payload:** bounded and
+  validated, never unbounded in-band.
+- **An evaluation outlives its view:** if the view closes before the
+  result arrives, the pending callback is pruned and the driver sees a
+  failed send — the never-block, never-stall rule applied to engine-side
+  races.
+- **Injection inherits the broker, like everything else a driver does.** A
+  script that triggers a permission request waits for the user's decision;
+  a driver never grants itself anything through injection.
+- **Extensions are the seam's second consumer, with their own grant path.**
+  Content scripts run injected JavaScript too, sanctioned per site by
+  install-time match patterns the user decides and can revoke — see
+  ADR-0014. No consumer gets an unbrokered injection path: content never
+  reaches into embedder powers, and neither does a driver without the
+  declared toggle.
+
 ### CI testability
 
-- The headless smoke test stays the automation contract's CI proof: no
-  display, no engine internals, hostile-event rejection asserted through
-  the same validation gate.
+- The automation contract's CI proof lives in unit tests over injected
+  channels — no display, no engine internals: hostile-event rejection
+  through the same validation gate, the capability gate refusing driver
+  requests by default, and permission requests waiting for the user. The
+  headless smoke test then covers the process seam: the binary runs
+  headless without a display and exits cleanly.
 - When the Servo adapter lands, the same seam gains end-to-end page tests
   (navigate, load state, screenshot) in CI; WebDriver conformance tests
   become possible against the engine's own server.
@@ -107,14 +142,16 @@ security posture (brokered permissions, hostile-input validation,
 fail-closed toggles) extends to drivers for free.
 
 **Negative:** drivers are limited to what the protocol expresses until CDP
-lands — no DOM queries or network interception yet. The `automation.enabled`
-toggle adds one more feature to reason about. WebDriver server enablement
-must not leak into default browser operation (off unless declared).
+lands — script injection is blunt by design (arbitrary JavaScript behind
+the gate), and network interception does not exist yet. The
+`automation.enabled` toggle adds one more feature to reason about.
+WebDriver server enablement must not leak into default browser operation
+(off unless declared).
 
 ## Reconsideration triggers
 
-- The Servo adapter milestone reaches rendering: revisit CDP-style control
-  and frame-capture ergonomics then, as ADR-0005 anticipated.
+- The Servo adapter milestone reaches rendering: revisit CDP-style
+  control and frame-capture ergonomics then.
 - A real harness or agent integration shows the typed seam's request set is
   too thin (e.g. needs DOM-level queries): extend the seam deliberately,
   never bolt on a parallel channel.

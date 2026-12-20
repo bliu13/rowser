@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<!-- Render fixture: script execution. The inline script runs synchronously
+    during parse and paints the panel; without script execution the region
+    stays white and the render check fails. -->
+<html>
+  <head>
+    <title>script fixture</title>
+    <style>
+      html, body { margin: 0; padding: 0; }
+      #panel { position: absolute; left: 0; top: 0; width: 160px; height: 80px; background: #ffffff; }
+    </style>
+  </head>
+  <body>
+    <div id="panel"></div>
+    <script>
+      document.getElementById("panel").style.background = "#123456";
+    </script>
+  </body>
+</html>

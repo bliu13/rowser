@@ -2,7 +2,9 @@
 # Release workflow (ADR-0008).
 #
 # Trigger: tag push `v*` ONLY. Never on branch pushes or PRs.
-# Guards: (1) tag-only firing, (2) release-exists check via GitHub API.
+# Guards, in run order: (1) tag-only firing, (2) workspace members agree
+# on one version and the tag matches it, (3) the local test suite passes,
+# (4) no release exists for this tag yet (GitHub API check).
 #
 # The tag is the release marker. A bump to Cargo.toml without a tag is
 # not a release; a tag without a matching Cargo.toml version is an error.

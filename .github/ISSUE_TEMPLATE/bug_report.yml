@@ -28,7 +28,7 @@ body:
       label: Steps to reproduce
       description: Commands, input files, or browser actions that trigger it.
       placeholder: |
-        1. Run `cargo run`
+        1. Run `cargo run -p browser-entry`
         2. Open ...
         3. Observe ...
     validations:

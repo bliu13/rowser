@@ -7,7 +7,9 @@
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-  use browser_protocol::{Command, Event, FrameHandle, InputEvent, LoadState, Permission, ViewId};
+  use browser_protocol::{
+    Bounds, Command, Event, FrameHandle, InputEvent, LoadState, MediaAction, Permission, PlaybackState, ViewId,
+  };
 
   /// Sizes crossing the boundary must be fixed-width, not pointer-width.
   ///
@@ -39,6 +41,74 @@ mod tests {
       },
       Command::GoBack { id: u64::MAX },
       Command::GoForward { id: u64::MAX },
+      Command::Reload { id: u64::MAX },
+      // The zoom command pins the only `f32` a command carries (the event
+      // path pins its own in `load_state_progress_round_trips`).
+      Command::SetPageZoom {
+        id: u64::MAX,
+        zoom: 1.75,
+      },
+      // One representative media action rides here; every variant is pinned
+      // by `media_actions_all_round_trip`.
+      Command::MediaAction {
+        id: 1,
+        action: MediaAction::Play,
+      },
+      // Every command variant round-trips, not just a few: CreateView and
+      // Resize pin the `Bounds` shape (a negative coordinate catches an
+      // i32<->u32 swap that equal magnitudes would not), InputEvent pins the
+      // wrapper, and the permission and authentication commands pin their
+      // field names.
+      Command::CreateView {
+        id: 1,
+        bounds: Bounds {
+          x: -1,
+          y: 0,
+          width: 1280,
+          height: 720,
+        },
+        url: "https://example.com".to_string(),
+      },
+      Command::Resize {
+        id: 1,
+        bounds: Bounds {
+          x: 0,
+          y: 0,
+          width: 800,
+          height: 600,
+        },
+      },
+      Command::InputEvent {
+        id: 1,
+        event: InputEvent::Key {
+          key: "a".to_string(),
+          pressed: true,
+          modifiers: 0x0,
+          repeat: false,
+        },
+      },
+      Command::GrantPermission {
+        id: 1,
+        permission: Permission::Camera,
+      },
+      Command::RevokePermission {
+        id: 1,
+        permission: Permission::Microphone,
+      },
+      // The credential commands pin their field names; the password rides
+      // as opaque text and may contain spaces.
+      Command::SupplyCredentials {
+        id: 1,
+        url: "https://example.com/".to_string(),
+        for_proxy: false,
+        username: "alice".to_string(),
+        password: "hunter2 with spaces".to_string(),
+      },
+      Command::CancelAuthentication {
+        id: 1,
+        url: "https://example.com/".to_string(),
+        for_proxy: true,
+      },
     ];
     for cmd in cmds {
       let json = serde_json::to_string(&cmd).expect("serialize");
@@ -47,14 +117,84 @@ mod tests {
     }
 
     let events = [
+      Event::UrlChanged {
+        id: 1,
+        url: "https://example.com".to_string(),
+      },
+      Event::TitleChanged {
+        id: 1,
+        title: "Example".to_string(),
+      },
+      Event::ImeUpdate {
+        id: 1,
+        text: "n".to_string(),
+      },
+      // FrameHandle's GpuTexture encoding is pinned by `driver_replies_
+      // round_trip`; the SharedMemory variant rides here so the frame
+      // handoff crosses the boundary in both directions of the test.
+      Event::FrameReady {
+        id: 1,
+        handle: FrameHandle::SharedMemory {
+          name: "f".into(),
+          size: 4096,
+        },
+      },
+      // Both favicon flavors round-trip: a stored icon names its store
+      // entry like any frame, and `None` is a distinct payload (the page
+      // has no icon) that must not collapse into a missing variant.
+      Event::FaviconChanged {
+        id: 1,
+        handle: Some(FrameHandle::SharedMemory {
+          name: "favicon-1".into(),
+          size: 1024,
+        }),
+      },
+      Event::FaviconChanged { id: 2, handle: None },
       Event::Crashed { id: ViewId::MAX },
       Event::PermissionRequested {
         id: 1,
         permission: Permission::Microphone,
       },
+      // The authentication request pins the proxy flag's wire spelling:
+      // a 407 challenge and an origin 401 must not collapse into one shape.
+      Event::AuthenticationRequested {
+        id: 1,
+        url: "https://example.com/".to_string(),
+        for_proxy: true,
+      },
+      // Every load state round-trips; Progress(f32) is pinned separately
+      // by `load_state_progress_round_trips`.
+      Event::LoadState {
+        id: 1,
+        state: LoadState::Started,
+      },
+      Event::LoadState {
+        id: 1,
+        state: LoadState::Complete,
+      },
       Event::LoadState {
         id: 1,
         state: LoadState::Failed,
+      },
+      Event::MediaMetadata {
+        id: ViewId::MAX,
+        title: "Song".into(),
+        artist: String::new(),
+        album: "Album".into(),
+      },
+      Event::MediaPlaybackState {
+        id: 1,
+        state: PlaybackState::Paused,
+      },
+      // Every playback state must survive the boundary as itself: the wire
+      // representation must not conflate "none" with "playing" or "paused".
+      Event::MediaPlaybackState {
+        id: 2,
+        state: PlaybackState::None,
+      },
+      Event::MediaPlaybackState {
+        id: 3,
+        state: PlaybackState::Playing,
       },
     ];
     for ev in events {
@@ -91,6 +231,29 @@ mod tests {
       let json = serde_json::to_string(&input).expect("serialize");
       let back: InputEvent = serde_json::from_str(&json).expect("deserialize");
       assert_eq!(format!("{back:?}"), format!("{input:?}"));
+    }
+  }
+
+  /// Every media action variant must cross the boundary as itself: the
+  /// spec-name mapping is the contract, so a renamed variant would break
+  /// every peer even though it still round-tripped.
+  #[test]
+  fn media_actions_all_round_trip() {
+    let actions = [
+      MediaAction::Play,
+      MediaAction::Pause,
+      MediaAction::SeekBackward,
+      MediaAction::SeekForward,
+      MediaAction::PreviousTrack,
+      MediaAction::NextTrack,
+      MediaAction::SkipAd,
+      MediaAction::Stop,
+    ];
+    for action in actions {
+      let cmd = Command::MediaAction { id: 1, action };
+      let json = serde_json::to_string(&cmd).expect("serialize");
+      let back: Command = serde_json::from_str(&json).expect("deserialize");
+      assert_eq!(format!("{back:?}"), format!("{cmd:?}"));
     }
   }
 

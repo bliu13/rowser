@@ -26,8 +26,14 @@ publish = false
 # `aws-lc-rs` is Servo's default Rustls crypto provider; dropping it would
 # break every `https://` load (the proof-of-life URL is https), so it stays
 # on explicitly even though we opt out of Servo's other defaults.
+#
+# `js_jit` is Servo's default SpiderMonkey JIT, re-enabled for the same
+# reason: with it off, JS runs interpreter-only and real pages crawl. It
+# also decides how mozjs_sys obtains SpiderMonkey (see the note above the
+# Servo-facing deps).
 servo = [
   "dep:servo",
+  "dep:browser-sandbox",
   "dep:url",
   "dep:dpi",
   "dep:rustls",
@@ -37,7 +43,23 @@ servo = [
   "servo/bundled",
   "servo/harfrust",
   "servo/aws-lc-rs",
+  "servo/js_jit",
 ]
+#
+# `media` is opt-in and deliberately separate from `servo`. Servo 0.9's
+# crates.io release enables its `media-gstreamer` feature in no feature
+# list of its own (verified from the registry source), so without it
+# Servo compiles its dummy media backend and playback silently does
+# nothing. Enabling the backend pulls Servo's GStreamer stack plus the
+# `gstreamer` bindings (v1_18): the build host needs GStreamer >= 1.18
+# development files and pkg-config, and runtime decoding needs decoder
+# plugins installed. That is exactly why this stays out of `servo` — the
+# stub build, the cross-target matrix, and dev machines without system
+# GStreamer must never pay for it or fail on it. Decode stays inside
+# Servo's own machinery (under Split: inside the content process), and
+# hardware-vs-software element selection is Servo's, driven by the
+# plugins present — rowser never reimplements or overrides it.
+media = ["servo", "servo/media-gstreamer"]
 
 [dependencies]
 browser-protocol = { workspace = true }
@@ -45,6 +67,12 @@ browser-config = { workspace = true }
 # Process-wide frame store: the engine puts rendered pixels here and names
 # them in `FrameReady` events; the shell reads them back (see the crate docs).
 browser-frames = { workspace = true }
+# Fail-closed URL policy for the driver seam: the WebDriver module
+# (servo-only) gates `LoadUrl` with `validate_navigable_url`, so the
+# network-facing server cannot become the door that skips the scheme
+# check every other URL surface applies. Optional because its only
+# consumer is servo-gated; the stub build graph stays untouched.
+browser-sandbox = { workspace = true, optional = true }
 # Facade only: the backend (env_logger) is installed by the binary.
 log = { workspace = true }
 
@@ -54,11 +82,14 @@ log = { workspace = true }
 # cargo unifies to one copy of each.
 crossbeam-channel = { workspace = true }
 
-# `js_jit` is deliberately off for now. mozjs_sys falls back to building
-# SpiderMonkey from source, which is slow, but it keeps the toolchain and
-# memory footprint down while the engine is still being stood up. Turn it on
-# once we are actually browsing pages and runtime speed matters more than
-# build time.
+# The `servo/js_jit` feature re-enables Servo's default SpiderMonkey JIT.
+# It decides how mozjs_sys obtains SpiderMonkey: with jit + intl enabled,
+# mozjs_sys downloads a prebuilt per-target archive from the servo/mozjs
+# release tagged with mozjs_sys's own version, falling back to a source
+# build if the download fails. Targets without a published asset (RISC-V,
+# the BSDs, Redox) compile from source with JIT on; with jit off,
+# SpiderMonkey always compiles from source. `intl` is always passed
+# through by servo-script, so jit is the switch that selects the download.
 #
 # Servo-facing deps, all behind the `servo` feature so the stub and the
 # cross-target matrix never see them. Versions mirror the Servo release's
@@ -97,14 +128,16 @@ webdriver_server = { package = "servo-webdriver-server", version = "0.9", option
 euclid = { version = "0.22", optional = true }
 
 # Real engine, from the crates.io release (published by the Servo project
-# with every release). default-features = false: skip the devtools/js_jit/
-# clipboard defaults a navigation-first adapter does not need; multiprocess
-# and the shaping/crypto backends come in via the `servo` feature above.
+# with every release). default-features = false: skip the devtools and
+# clipboard defaults a navigation-first adapter does not need (`js_jit` is
+# deliberately re-enabled — see the note above); multiprocess and the
+# shaping/crypto backends come in via the `servo` feature above.
 #
-# The `multiprocess` cargo feature only compiles Servo's content-process
-# paths. The runtime topology is `opts.multiprocess` (default false, never
-# set by the adapter), so content runs in-process today (ADR-0001); wiring
-# the real split is an integration task (ADR-0001 decision 4).
+# The `multiprocess` cargo feature compiles Servo's content-process paths,
+# including the `run_content_process` entry the binaries dispatch to. The
+# runtime topology is `opts.multiprocess`, which the adapter sets from the
+# configured spawn mode: Split asks Servo for real content processes, the
+# stub build keeps everything on one thread (ADR-0001).
 servo = { version = "0.9", optional = true, default-features = false, features = [
   "multiprocess",
 ] }

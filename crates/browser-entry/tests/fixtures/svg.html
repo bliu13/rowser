@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+  <head>
+    <title>svg fixture</title>
+  </head>
+  <body>
+    <!-- Inline SVG paint fixture. Servo 0.9 constraints, observed
+      2026-12-20 (ledger: docs/reference/engine-gaps.md): the <svg> carries
+      no xmlns (an explicit one paints nothing - EG-01), and there is no
+      <style> element or style attribute (both disturbed parse and layout on
+      an SVG page - EG-03). Keep whitespace around the element minimal: a
+      single node is safe, but formatted multi-line or indented markup
+      around inline SVG blanks the paint in the pinned engine (EG-02;
+      trigger not fully narrowed). --><svg width="120" height="400">
+      <circle cx="60" cy="60" r="50" fill="#ff0000"></circle>
+      <rect x="0" y="130" width="120" height="60" fill="#0000ff"></rect>
+      <path d="M0 200 L60 200 L30 250 Z" fill="#008000"></path>
+    </svg>
+  </body>
+</html>

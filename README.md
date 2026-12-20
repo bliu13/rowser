@@ -4,49 +4,30 @@ A security-conscious, modular browser built on [Servo](https://servo.org).
 
 ## Overview
 
-rowser is designed with defense-in-depth: Rust memory safety, kernel-enforced
-containment (seccomp-bpf, Landlock, Seatbelt, AppContainer), and strict IPC
-boundaries. The architecture separates UI shell, browser state, engine
-embedding, and OS sandboxing into distinct crates.
+rowser is designed with defense-in-depth: Rust memory safety, strict IPC
+boundaries, and kernel-enforced containment where the platform supports it
+(seccomp-bpf + namespaces on x86-64 Linux, Seatbelt on x86-64 macOS; other
+mechanisms are declared but not driven). See the
+[safety model](docs/explanation/safety-model.md) for the full matrix. The
+architecture separates UI shell, browser state, engine embedding, and OS
+sandboxing into distinct crates.
 
-**Current status:** pre-1.0, early development. The Servo adapter is a stub;
-the sandbox layer reports containment status per platform. Start at
-[`docs/README.md`](docs/README.md) for the documentation index.
+The default build runs the stub engine; the real Servo engine sits behind
+the `servo` feature, and the sandbox layer reports containment status per
+platform. Start at [`docs/README.md`](docs/README.md) for the documentation
+index.
 
-## Building
+## Building and testing
 
-```sh
-cargo build --workspace
-```
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for prerequisites, build and test
+commands, and what CI runs.
 
-The workspace is pinned to a specific Rust version via `rust-toolchain.toml`.
-Rustup will select it automatically.
+## Crate structure
 
-## Testing
-
-```sh
-./scripts/test-local.sh        # tests + fmt + clippy (fast, host arch only)
-./scripts/test-local.sh cov    # adds coverage
-```
-
-CI runs the full portability matrix (all supported targets), supply-chain
-checks (`cargo-deny`), and repo-wide linting (MegaLinter).
-
-## Crate Structure
-
-| Crate                  | Role                                                                   |
-|------------------------|------------------------------------------------------------------------|
-| `browser-protocol`     | Typed IPC contract. Everything crossing a process boundary lives here. |
-| `browser-config`       | Declared feature table: keys, defaults, risk tiers, UI rows.           |
-| `browser-platform`     | OS-specific capabilities behind one trait; per-OS modules.             |
-| `browser-core`         | UI-agnostic state and policy. The permission broker.                   |
-| `browser-sandbox`      | Containment status and hostile-input validation.                       |
-| `browser-engine-servo` | Servo adapter (currently a stub; see below).                           |
-| `shell-iced`           | Presentation and input forwarding. Holds no secrets or policy.         |
-| `browser-entry`        | Thin binary entry point; composing the crates above.                   |
-
-Detailed crate boundaries and dependency rules are documented in
-[`docs/reference/crates.md`](docs/reference/crates.md).
+Ten crates: the typed IPC contract, browser state and policy, platform
+facts, hostile-input validation, the frame store, the Servo engine adapter,
+two shells, and the entry binary. Roles, boundaries, and dependency rules
+are documented in [`docs/reference/crates.md`](docs/reference/crates.md).
 
 ## Documentation
 

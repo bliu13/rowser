@@ -11,6 +11,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# Library crates, the same list CI builds per target (ci.yml cross-targets).
+# browser-frames rides along transitively (shell-iced depends on it); the bin
+# crates shell-cli and browser-entry are built and exercised by `cargo test
+# --workspace` on the host instead.
 CRATES=(browser-protocol browser-config browser-platform browser-core browser-sandbox browser-engine-servo shell-iced)
 FILTER="${1:-}"
 
@@ -52,8 +56,19 @@ failed=0
 for target in "${TARGETS[@]}"; do
   [[ -n "$FILTER" && "$target" != *"$FILTER"* ]] && continue
   printf '== %s ==\n' "$target"
+  # Two distinct skip cases, told apart on purpose: a triple rustc does not
+  # know at all, and a known target whose std is not installed. `rustc
+  # --print target-list` lists every triple the compiler knows whether or not
+  # its std is present, so it cannot answer "installed" by itself; when
+  # rustup manages the toolchain, ask it instead. Without rustup the
+  # known-target check is all we have, and a missing std surfaces as a build
+  # failure.
   if ! rustc --print target-list 2>/dev/null | grep -qx "$target"; then
-    echo "   skipped: target not installed (rustup target add $target)"
+    echo "   skipped: target unknown to this rustc"
+    continue
+  fi
+  if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -qx "$target"; then
+    echo "   skipped: std not installed for it (rustup target add $target)"
     continue
   fi
   for crate in "${CRATES[@]}"; do

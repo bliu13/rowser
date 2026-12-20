@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- Render fixture: subresources. The iframe forces a second HTTP request
+    (/subresource-inner.html on the fixture server); the render check
+    asserts the inner page's colour inside the iframe area, proving both
+    the fetch and its rendering. -->
+<html>
+  <head>
+    <title>subresource fixture</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+      }
+      #frame {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 200px;
+        height: 100px;
+        border: none;
+      }
+    </style>
+  </head>
+  <body>
+    <iframe id="frame" src="/subresource-inner.html"></iframe>
+  </body>
+</html>
