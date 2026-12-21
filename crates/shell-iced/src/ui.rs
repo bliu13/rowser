@@ -18,8 +18,10 @@
 use crate::Shell;
 use crate::theme::{spacing, typography, window};
 use browser_config::{BROWSER_NAME, FeatureConfig, FeatureRow, FeatureStatus};
-use browser_protocol::{DialogKind, InputEvent, Permission, ViewId};
+use browser_protocol::{ContextMenuAction, DialogKind, InputEvent, Permission, ViewId};
+use iced::advanced::Overlay;
 use iced::advanced::layout;
+use iced::advanced::layout::Node;
 use iced::advanced::mouse;
 use iced::advanced::overlay;
 use iced::advanced::renderer;
@@ -33,6 +35,7 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::Row;
 use iced::widget::image::{FilterMethod, Handle};
+use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, ContentFit, Element, Event, Length, Point, Rectangle, Size, Subscription, Task, Vector};
 use std::collections::HashMap;
@@ -70,6 +73,44 @@ mod glyphs {
 
 /// Address-bar placeholder text.
 const ADDRESS_PLACEHOLDER: &str = "Enter a URL…";
+
+/// The widest the context-menu panel grows before its entries would wrap:
+/// the panel is anchored at the pointer, so it cannot stretch to the whole
+/// window — the cap keeps it near a native menu's width while staying
+/// readable (labels are engine-authored and unbounded).
+const MENU_MAX_WIDTH: f32 = 320.0;
+
+/// The browser-level keyboard shortcuts. Letters match on the character
+/// the key produced, lower-cased; Shift does not block a match (every
+/// binding lives in Chrome or Firefox too). Tab and the arrows match their
+/// named keys. The set is deliberately narrow: browser chrome only. Page-
+/// level keys stay with the page — Ctrl+A/C/V/F/X/Z belong to the focused
+/// element and any future in-page find (an engine gap), not to shell
+/// shortcuts. On macOS the Command key stands in for Control (see
+/// [`shortcut_for`]). Public because it rides a variant of the public
+/// [`Message`] enum: a private type in a reachable field is a
+/// `private_interfaces` warning, and there is nothing to elide here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shortcut {
+  /// Ctrl/Cmd+T: open a new tab and select it.
+  NewTab,
+  /// Ctrl/Cmd+W: close the selected tab.
+  CloseTab,
+  /// Ctrl/Cmd+R: reload the selected tab.
+  Reload,
+  /// Ctrl/Cmd+Tab: cycle to the next tab in strip order.
+  NextTab,
+  /// Ctrl+Shift+Tab: cycle to the previous tab (the Shift makes it
+  /// distinct from [`Shortcut::NextTab`]).
+  PreviousTab,
+  /// Alt+ArrowLeft / Alt+ArrowRight: history steps. The arrows carry no
+  /// Ctrl/Cmd, which keeps them off the page's own arrow-key handling.
+  GoBack,
+  GoForward,
+  /// Ctrl/Cmd+<digit>: select the Nth tab (1-9); 0 is unbound so it does
+  /// not collide with a zoom reset if one is ever added.
+  SelectTabByIndex(u8),
+}
 
 /// Messages the iced runtime can deliver to the application.
 #[derive(Debug, Clone)]
@@ -117,6 +158,18 @@ pub enum Message {
   /// cannot clear a newer one that arrived in between (see
   /// [`Shell::dismiss_notification`]).
   DismissNotification { view: ViewId, notification_id: u64 },
+  /// The user picked an entry from a tab's open context menu. Carries the
+  /// menu id as rendered, so a click drawn for a withdrawn menu cannot
+  /// answer a newer one (see [`Shell::resolve_menu`]).
+  ContextMenuAction {
+    view: ViewId,
+    menu_id: u64,
+    action: ContextMenuAction,
+  },
+  /// The user dismissed a tab's open context menu without selecting — the
+  /// panel's close affordance. Same stale-id guard as
+  /// [`Message::ContextMenuAction`].
+  DismissContextMenu { view: ViewId, menu_id: u64 },
   /// An input event for the selected tab's page, produced by the viewport
   /// widget (pointer, scroll) or the keyboard subscription.
   Input(InputEvent),
@@ -124,6 +177,21 @@ pub enum Message {
   /// commits) that no widget captured. Mapped to protocol IME events in
   /// [`App::update`], which tracks the composition state the mapping needs.
   InputMethod(iced::advanced::input_method::Event),
+  /// An uncaptured key press matched a browser-level shortcut (see
+  /// [`Shortcut`] and [`shortcut_for`]): the press is consumed here and
+  /// never reaches the page. The matching release is suppressed by the
+  /// listener itself — see [`release_consumed`] — so the page does not hear
+  /// the other half of a consumed combo.
+  Shortcut(Shortcut),
+  /// The pointer moved inside the viewport widget: its position in window
+  /// coordinates, published by the widget so a context menu can anchor at
+  /// the cursor (see [`App::menu_overlay`]). Only positions that changed are
+  /// published.
+  PointerPosition(Point),
+  /// The window was resized. Every open view is told the new page-area
+  /// bounds so Servo repaints at the right size instead of leaving the
+  /// viewport letterboxed inside a stale frame (see [`App::resize_all_views`]).
+  WindowResized(Size),
 }
 
 /// Application state: the broker plus the presentation data the UI needs.
@@ -168,6 +236,11 @@ pub struct App {
   /// state (see [`App::apply_ime_event`]). Reset when the selection changes
   /// — a composition never spans tabs.
   ime_composing: bool,
+  /// The last pointer position published by the viewport widget, in window
+  /// coordinates (`None` until the pointer has been seen): the anchor a
+  /// context menu opens at, since the engine reports no position of its own
+  /// (see [`App::menu_overlay`]).
+  pointer: Option<Point>,
 }
 
 impl App {
@@ -187,6 +260,7 @@ impl App {
       signalled,
       dialog_inputs: HashMap::new(),
       ime_composing: false,
+      pointer: None,
     }
   }
 
@@ -268,11 +342,19 @@ impl App {
 /// `signalled` is the entry binary's termination-signal flag (see the
 /// [`App::signalled`] field docs): a recorded signal exits the app on the
 /// next engine poll instead of waiting for the window to close.
+/// The window's view: the app's layout with the held context menu carried as
+/// the overlay. A named function, not a closure: `iced::application` needs a
+/// view valid for *any* lifetime, and a closure would be checked against one
+/// specific borrowed reference.
+fn view(app: &App) -> Root<'_> {
+  Root::new(app.view(), app.menu_overlay())
+}
+
 pub fn run(webdriver_port: Option<u16>, signalled: Arc<AtomicU8>) -> iced::Result {
   iced::application(
     move || App::with_webdriver(webdriver_port, Arc::clone(&signalled)),
     App::update,
-    App::view,
+    view,
   )
   .title(BROWSER_NAME)
   .theme(|app: &App| crate::theme::iced_theme(app.shell.theme_preference()))
@@ -387,6 +469,16 @@ impl App {
         // this toast was drawn stays up.
         self.shell.dismiss_notification(view, notification_id);
       }
+      Message::ContextMenuAction { view, menu_id, action } => {
+        // Same stale-id rule as the toast: the engine may have withdrawn
+        // this menu (dismissal event) between drawing the panel and the
+        // click landing. The refusal is silent by design — a late click on
+        // a gone menu has nothing to tell the user.
+        self.shell.resolve_menu(view, menu_id, action);
+      }
+      Message::DismissContextMenu { view, menu_id } => {
+        self.shell.dismiss_menu(view, menu_id);
+      }
       Message::Input(event) => {
         if let Some(id) = self.selected {
           self.shell.send_input(id, event);
@@ -407,11 +499,87 @@ impl App {
           self.ime_composing = false;
         }
       }
+      Message::PointerPosition(position) => self.pointer = Some(position),
+      Message::WindowResized(size) => self.resize_all_views(size),
+      Message::Shortcut(shortcut) => match shortcut {
+        Shortcut::NewTab => {
+          self.new_tab(NEW_TAB_URL);
+        }
+        Shortcut::CloseTab => {
+          if let Some(id) = self.selected {
+            self.close_tab(id);
+          }
+        }
+        Shortcut::Reload => {
+          if let Some(id) = self.selected {
+            self.shell.reload(id);
+          }
+        }
+        Shortcut::GoBack => {
+          if let Some(id) = self.selected {
+            self.shell.go_back(id);
+          }
+        }
+        Shortcut::GoForward => {
+          if let Some(id) = self.selected {
+            self.shell.go_forward(id);
+          }
+        }
+        Shortcut::NextTab | Shortcut::PreviousTab => {
+          // Cycle in strip order (creation order — the strip's own order,
+          // see `tab_urls`), wrapping at both ends. With no valid current
+          // selection, NextTab lands on the first tab and PreviousTab on
+          // the last — each direction's natural entry point.
+          let ids: Vec<_> = self.shell.tab_urls().into_iter().map(|(id, _)| id).collect();
+          if !ids.is_empty() {
+            let current = ids.iter().position(|&id| Some(id) == self.selected);
+            let forward = matches!(shortcut, Shortcut::NextTab);
+            let next = match (forward, current) {
+              (true, Some(pos)) => (pos + 1) % ids.len(),
+              (true, None) => 0,
+              (false, Some(pos)) => (pos + ids.len() - 1) % ids.len(),
+              (false, None) => ids.len() - 1,
+            };
+            self.select(ids[next]);
+          }
+        }
+        Shortcut::SelectTabByIndex(index) => {
+          // 1-based, like the binding's namesake in every browser: index 0
+          // is unreachable (the resolver maps digits 1-9 only).
+          let ids: Vec<_> = self.shell.tab_urls().into_iter().map(|(id, _)| id).collect();
+          if let Some(&id) = ids.get((index - 1) as usize) {
+            self.select(id);
+          }
+        }
+      },
     }
     self.refresh_viewport();
     self.refresh_tab_icons();
     self.prune_dialog_inputs();
     Task::none()
+  }
+
+  /// Tell every open view the new page-area bounds after a window resize,
+  /// and remember the size so tabs opened from now on start at it.
+  ///
+  /// The engine paints at whatever size its rendering context was created
+  /// with; without this, resizing the window would leave frames at the old
+  /// size and the viewport widget's `Contain` fit would letterbox them.
+  /// The bounds are the whole-window size because the tab strip and toolbar
+  /// are shell chrome drawn above the page — the engine's surface is the
+  /// page area alone, and iced scales the frame into whatever bounds the
+  /// viewport widget has. Logical-to-physical conversion needs a scale
+  /// factor this single-window architecture does not track; the engine
+  /// clamps to at least 1px internally and refuses absurd sizes, so the
+  /// clamp here keeps it from seeing a refused resize.
+  fn resize_all_views(&mut self, size: Size) {
+    use browser_protocol::MAX_DIMENSION;
+    let width = (size.width as u32).clamp(1, MAX_DIMENSION);
+    let height = (size.height as u32).clamp(1, MAX_DIMENSION);
+    self.shell.set_view_size(width, height);
+    for (id, _) in self.shell.tab_urls() {
+      self.shell.resize_view(id, width, height);
+    }
   }
 
   /// Map one raw windowing-system input-method event onto the engine's
@@ -585,10 +753,12 @@ impl App {
     // Engine polling plus the app-level input listener (keyboard and IME).
     // The listener only sees events no widget captured, so focus routing —
     // address bar versus page — falls out of iced's capture semantics
-    // instead of hand-kept focus state.
+    // instead of hand-kept focus state. Window resizes are subscribed
+    // separately so every open view can be told the new bounds.
     Subscription::batch([
       iced::time::every(EVENT_POLL).map(|_| Message::EngineEvents),
       iced::event::listen_with(runtime_event_to_message),
+      iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size)),
     ])
   }
 
@@ -603,11 +773,37 @@ impl App {
     } else {
       self.browser_view()
     };
-    column![strip, toolbar, body]
+    // The status line sits under the body: it appears only when the
+    // selected tab's page set status text, so most renders add nothing.
+    let mut root = column![strip, toolbar, body];
+    if let Some(status) = self.status_bar() {
+      root = root.push(status);
+    }
+    root
       .spacing(spacing::NONE)
       .width(Length::Fill)
       .height(Length::Fill)
       .into()
+  }
+
+  /// The status line for the selected tab: the page's status text (link
+  /// hover, `window.status`) as a slim bar. `None` when no tab is selected
+  /// or the page set no status text, so the caller adds nothing. The text
+  /// is content-supplied: it renders here, where the user reads it, and
+  /// never rides a log line.
+  fn status_bar(&self) -> Option<Element<'_, Message>> {
+    let id = self.selected?;
+    let status = self.shell.tab(id)?.status_text.as_str();
+    if status.is_empty() {
+      return None;
+    }
+    Some(
+      container(text(status).size(typography::SMALL))
+        .padding(iced::Padding::new(spacing::XS).horizontal(spacing::MD))
+        .style(crate::theme::panel)
+        .width(Length::Fill)
+        .into(),
+    )
   }
 
   /// The tab strip: one tab per open view, then a "+" to add. Selected tab
@@ -643,11 +839,11 @@ impl App {
           .width(Length::Fixed(TAB_ICON_SIZE))
           .height(Length::Fixed(TAB_ICON_SIZE))
           .content_fit(ContentFit::Contain),
-        text(url).size(typography::BODY)
+        tab_label(url)
       ]
       .spacing(spacing::XS)
       .into(),
-      None => text(url).size(typography::BODY).into(),
+      None => tab_label(url).into(),
     };
     let tab = if selected {
       button(label_content)
@@ -703,6 +899,9 @@ impl App {
     if let Some(prompt) = self.permission_prompt() {
       body = body.push(prompt);
     }
+    // The context menu is no longer part of this stack: it renders as an
+    // overlay anchored at the pointer (see `App::menu_overlay`), not between
+    // the toolbar and the page.
     // The notification toast rides above the viewport: unlike a dialog it
     // blocks nothing, but it is the page's message to the user and stays
     // until dismissed.
@@ -822,6 +1021,84 @@ impl App {
         .style(crate::theme::panel)
         .width(Length::Fill)
         .into(),
+    )
+  }
+
+  /// The context menu of the selected tab as a window overlay anchored at
+  /// the last pointer position: one row per entry the engine reported, plus
+  /// a close affordance that dismisses with no selection. `None` when the
+  /// tab holds no menu.
+  ///
+  /// The engine reports no position of its own (Servo's `ContextMenu`
+  /// control carries items and element info, never coordinates), so the
+  /// anchor is the pointer the shell last saw inside the viewport widget —
+  /// a right-click opens the menu under the cursor, the way Chrome and
+  /// Firefox do. Before the pointer has been seen the panel falls back to
+  /// the window centre.
+  ///
+  /// Labels are engine-authored text (page titles and URLs among them):
+  /// they render here, where the user reads them, and never ride a log
+  /// line. An entry the engine marked disabled renders as plain text with
+  /// no button — offering one would only earn a refusal.
+  fn menu_overlay(&self) -> Option<overlay::Element<'_, Message, iced::Theme, iced::Renderer>> {
+    let id = self.selected?;
+    let menu = self.shell.pending_menu(id)?;
+    // No pointer seen yet (the user navigated before ever moving the mouse
+    // over the page): anchor at the window centre — a sane fallback, not a
+    // panic, and the menu still dismisses like any other.
+    let anchor = self
+      .pointer
+      .unwrap_or(Point::new(window::SIZE.width / 2.0, window::SIZE.height / 2.0));
+    let panel: Element<'static, Message> = self.menu_panel(id, &menu)?;
+    Some(overlay::Element::new(Box::new(MenuOverlay::new(panel, anchor))))
+  }
+
+  /// The context-menu panel content: one row per entry the engine
+  /// reported, plus a close affordance. Rendered by [`App::menu_overlay`]
+  /// at the pointer; see that method for the placement rationale. `'static`
+  /// because the boxed overlay outlives this call — the labels are owned
+  /// strings, so nothing borrowed has to ride along.
+  fn menu_panel(&self, id: ViewId, menu: &browser_core::PendingMenu) -> Option<Element<'static, Message>> {
+    let mut lines = column![].spacing(spacing::XS);
+    for item in &menu.items {
+      match item {
+        browser_protocol::ContextMenuItem::Separator => {
+          // A thin horizontal rule divides the entries, matching how a
+          // native menu draws its separator.
+          lines = lines.push(iced::widget::rule::horizontal(1.0));
+        }
+        browser_protocol::ContextMenuItem::Item { label, action, enabled } => {
+          let entry: Element<'_, Message> = if *enabled {
+            button(text(label.clone()))
+              .on_press(Message::ContextMenuAction {
+                view: id,
+                menu_id: menu.menu_id,
+                action: *action,
+              })
+              .into()
+          } else {
+            text(label.clone()).into()
+          };
+          lines = lines.push(entry);
+        }
+      }
+    }
+    Some(
+      container(
+        row![
+          lines,
+          button(text("Close")).on_press(Message::DismissContextMenu {
+            view: id,
+            menu_id: menu.menu_id,
+          }),
+        ]
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center),
+      )
+      .padding(iced::Padding::new(spacing::SM).horizontal(spacing::MD))
+      .style(crate::theme::panel)
+      .max_width(MENU_MAX_WIDTH)
+      .into(),
     )
   }
 
@@ -1000,6 +1277,14 @@ fn placeholder_url(shell: &Shell, id: ViewId) -> String {
   }
 }
 
+/// A tab-strip label for `url`: body-sized text that never wraps. The strip
+/// is a horizontal row of fixed-height tabs, so a long URL must stay on one
+/// line (overflowing into the neighbouring tabs' space at worst) rather than
+/// wrap into a second line and grow the strip.
+fn tab_label(url: String) -> iced::widget::Text<'static> {
+  text(url).size(typography::BODY).wrapping(Wrapping::None)
+}
+
 /// The page viewport: the selected tab's rendered frame, plus the pointer
 /// mapping that turns iced mouse events into protocol [`InputEvent`]s.
 ///
@@ -1010,9 +1295,11 @@ fn placeholder_url(shell: &Shell, id: ViewId) -> String {
 /// ([`PressedButtons`]) so a release that lands outside the viewport — or
 /// over another widget — still reaches the page instead of leaving a button
 /// stuck down; a window focus loss finishes any press whose release the OS
-/// swallowed. Keyboard input deliberately does not live here — it arrives
-/// through the app-level subscription, which already respects widget focus
-/// capture.
+/// swallowed. The pointer's window position is tracked in the same state and
+/// published on every move that changed it, so the app can anchor a context
+/// menu at the cursor (see [`Message::PointerPosition`]). Keyboard input
+/// deliberately does not live here — it arrives through the app-level
+/// subscription, which already respects widget focus capture.
 struct Viewport<'a, Message> {
   content: Element<'a, Message>,
   /// The displayed frame's dimensions: what `Contain` scales into the
@@ -1036,12 +1323,292 @@ impl<'a, Message> Viewport<'a, Message> {
   }
 }
 
+/// The window's root widget: the app's layout plus the context menu overlay.
+///
+/// The runtime asks the *root* widget for an overlay once per frame and asks
+/// nothing of the widgets inside it, so a menu that rides in the layout tree
+/// would never be drawn — a container forwards its overlay request to its
+/// children only. This widget is the root: it lays out, updates, and draws
+/// exactly what `view()` produced, and contributes the held context menu as
+/// the window's overlay.
+struct Root<'a> {
+  /// The app's layout: tab strip, toolbar, and body.
+  body: Element<'a, Message>,
+  /// The context menu to draw above it, when one is held.
+  menu: Option<overlay::Element<'a, Message, iced::Theme, iced::Renderer>>,
+}
+
+impl<'a> Root<'a> {
+  fn new(body: Element<'a, Message>, menu: Option<overlay::Element<'a, Message, iced::Theme, iced::Renderer>>) -> Self {
+    Self { body, menu }
+  }
+}
+
+impl Widget<Message, iced::Theme, iced::Renderer> for Root<'_> {
+  // The root owns no state of its own and hands the whole tree to the
+  // layout beneath it: that is a `Column`, which indexes `tree.children`
+  // while laying out. Forwarding tag, state, children, and diff — exactly
+  // what iced's `Container` does for its content — keeps the tree the body
+  // expects and lets the runtime's cache reconcile the chrome between
+  // rebuilds.
+  fn tag(&self) -> tree::Tag {
+    self.body.as_widget().tag()
+  }
+
+  fn state(&self) -> tree::State {
+    self.body.as_widget().state()
+  }
+
+  fn children(&self) -> Vec<Tree> {
+    self.body.as_widget().children()
+  }
+
+  fn diff(&self, tree: &mut Tree) {
+    self.body.as_widget().diff(tree);
+  }
+
+  fn size(&self) -> Size<Length> {
+    self.body.as_widget().size()
+  }
+
+  fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &layout::Limits) -> Node {
+    self.body.as_widget_mut().layout(tree, renderer, limits)
+  }
+
+  fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &iced::Renderer, operation: &mut dyn Operation) {
+    self.body.as_widget_mut().operate(tree, layout, renderer, operation);
+  }
+
+  fn update(
+    &mut self,
+    tree: &mut Tree,
+    event: &Event,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    renderer: &iced::Renderer,
+    clipboard: &mut dyn Clipboard,
+    shell: &mut IcedShell<'_, Message>,
+    viewport: &Rectangle,
+  ) {
+    self
+      .body
+      .as_widget_mut()
+      .update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+  }
+
+  fn mouse_interaction(
+    &self,
+    tree: &Tree,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    viewport: &Rectangle,
+    renderer: &iced::Renderer,
+  ) -> mouse::Interaction {
+    self
+      .body
+      .as_widget()
+      .mouse_interaction(tree, layout, cursor, viewport, renderer)
+  }
+
+  fn draw(
+    &self,
+    tree: &Tree,
+    renderer: &mut iced::Renderer,
+    theme: &iced::Theme,
+    style: &renderer::Style,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    viewport: &Rectangle,
+  ) {
+    self
+      .body
+      .as_widget()
+      .draw(tree, renderer, theme, style, layout, cursor, viewport);
+  }
+
+  fn overlay<'b>(
+    &'b mut self,
+    _tree: &'b mut Tree,
+    _layout: Layout<'b>,
+    _renderer: &iced::Renderer,
+    _viewport: &Rectangle,
+    _translation: Vector,
+  ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+    self.menu.take()
+  }
+}
+
+// iced has no blanket `From<impl Widget>`: every widget implements the
+// conversion by hand, so this root does too.
+impl<'a> From<Root<'a>> for Element<'a, Message, iced::Theme, iced::Renderer> {
+  fn from(root: Root<'a>) -> Self {
+    Element::new(root)
+  }
+}
+
+/// The context menu as a window overlay: draws the panel at the anchor —
+/// the last pointer position the viewport published — clamped inside the
+/// window so it can never hang off an edge.
+///
+/// The runtime lays the overlay out against the *whole window* (the bounds
+/// handed to [`iced::advanced::Overlay::layout`] are the window's), so the
+/// anchor is expressed in window coordinates — the same space the viewport
+/// publishes. The vertical choice and the edge clamping live in
+/// [`menu_position`], a pure function so its branches are testable without a
+/// renderer.
+///
+/// The panel is laid out and updated through a fresh tree on every pass.
+/// Holding one across frames instead would mean reconciling it against a
+/// panel that may be a different menu entirely — an entry set can change
+/// while the menu is open — so state is rebuilt rather than carried, and the
+/// only cost is a button's pressed flag resetting if `view()` re-runs
+/// between a press and its release.
+struct MenuOverlay {
+  /// The panel content: entries plus the close affordance (see
+  /// [`App::menu_panel`]).
+  panel: Element<'static, Message>,
+  /// Where the menu opens, in window coordinates.
+  anchor: Point,
+}
+
+/// Where an anchored menu lands: the top-left corner of its panel.
+///
+/// Pure placement rule, shared by [`MenuOverlay`] and its tests: open below
+/// the anchor when the panel fits there and that side has at least as much
+/// room as the other, otherwise flip upward so the panel's bottom edge meets
+/// the anchor, then clamp both axes into the window so a panel taller or
+/// wider than any single space still stays fully visible.
+fn menu_position(anchor: Point, size: Size, bounds: Size) -> Point {
+  let space_below = bounds.height - anchor.y;
+  let space_above = anchor.y;
+  // Prefer below only when the panel actually fits there *and* that side has
+  // at least as much room as the other; "fits below" alone would leave a
+  // menu pinned to the bottom edge opening downward into nothing while a
+  // taller space sits above it.
+  let fits_below = space_below >= size.height;
+  let opens_below = if fits_below {
+    space_below >= space_above
+  } else {
+    // Nothing below holds the whole panel: take whichever side is roomier,
+    // which is what keeps an anchored menu visible when either is short.
+    space_above > space_below
+  };
+  let mut position = if opens_below {
+    Point::new(anchor.x, anchor.y)
+  } else {
+    Point::new(anchor.x, (anchor.y - size.height).max(0.0))
+  };
+  // Clamp both axes into the window. The vertical clamp bites only when the
+  // panel is taller than the whole window — neither side can hold it, so it
+  // starts at the top rather than hanging off the bottom. The horizontal one
+  // bites when the anchor sits within a panel-width of the right edge.
+  position.x = position.x.min((bounds.width - size.width).max(0.0));
+  position.y = position.y.min((bounds.height - size.height).max(0.0));
+  position
+}
+
+impl MenuOverlay {
+  fn new(panel: Element<'static, Message>, anchor: Point) -> Self {
+    Self { panel, anchor }
+  }
+}
+
+impl Overlay<Message, iced::Theme, iced::Renderer> for MenuOverlay {
+  fn layout(&mut self, renderer: &iced::Renderer, bounds: Size) -> Node {
+    // The panel wants its natural size, capped so an anchored menu can never
+    // run off the window: at most the space to the right edge, at most the
+    // design token width.
+    let limits = layout::Limits::new(
+      Size::ZERO,
+      Size::new((bounds.width - self.anchor.x).max(0.0), bounds.height),
+    )
+    .max_width(MENU_MAX_WIDTH);
+
+    let mut tree = Tree::empty();
+    let node = self.panel.as_widget_mut().layout(&mut tree, renderer, &limits);
+    node.clone().move_to(menu_position(self.anchor, node.size(), bounds))
+  }
+
+  fn draw(
+    &self,
+    renderer: &mut iced::Renderer,
+    theme: &iced::Theme,
+    style: &renderer::Style,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+  ) {
+    // The runtime hands the overlay a layout whose position is the node's;
+    // drawing the panel there lands it at the anchored position. Drawing
+    // reads state only, so a fresh tree serves (see `layout`).
+    let tree = Tree::empty();
+    self
+      .panel
+      .as_widget()
+      .draw(&tree, renderer, theme, style, layout, cursor, &layout.bounds());
+  }
+
+  fn update(
+    &mut self,
+    event: &Event,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    renderer: &iced::Renderer,
+    clipboard: &mut dyn Clipboard,
+    shell: &mut IcedShell<'_, Message>,
+  ) {
+    // Buttons inside the panel answer with `Message::ContextMenuAction` /
+    // `DismissContextMenu`; they publish through the shell like any widget.
+    let mut tree = Tree::empty();
+    self.panel.as_widget_mut().update(
+      &mut tree,
+      event,
+      layout,
+      cursor,
+      renderer,
+      clipboard,
+      shell,
+      &layout.bounds(),
+    );
+
+    // A click over the panel belongs to the menu even when it lands on the
+    // padding or a disabled entry: a button claims an event only while the
+    // cursor is over *it*, so an unclaimed press would otherwise reach the
+    // viewport and arrive at the page as a pointer press — a phantom click
+    // on whatever sits under the menu.
+    if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && cursor.is_over(layout.bounds()) {
+      shell.capture_event();
+    }
+  }
+
+  fn mouse_interaction(
+    &self,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    renderer: &iced::Renderer,
+  ) -> mouse::Interaction {
+    let tree = Tree::empty();
+    self
+      .panel
+      .as_widget()
+      .mouse_interaction(&tree, layout, cursor, &layout.bounds(), renderer)
+  }
+}
+
 /// Which buttons the page is currently holding: bit *n* set means protocol
 /// button code *n* was pressed on the page and not yet released. The
 /// viewport tracks this itself because iced delivers every event to every
 /// widget, but a release can arrive after the cursor left the viewport (or
 /// over another widget) — without tracking, the page would keep the button
 /// stuck down.
+#[derive(Default)]
+struct ViewportState {
+  /// The button presses the page is holding (see [`PressedButtons`]).
+  pressed: PressedButtons,
+  /// The last pointer position published to the app, in window coordinates.
+  /// `None` until the pointer has been seen inside the widget.
+  pointer: Option<Point>,
+}
+
 #[derive(Default)]
 struct PressedButtons(u8);
 
@@ -1083,11 +1650,11 @@ impl PressedButtons {
 // the viewport widget cannot be generic over them.
 impl Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Message> {
   fn tag(&self) -> tree::Tag {
-    tree::Tag::of::<PressedButtons>()
+    tree::Tag::of::<ViewportState>()
   }
 
   fn state(&self) -> tree::State {
-    tree::State::new(PressedButtons::default())
+    tree::State::new(ViewportState::default())
   }
 
   fn children(&self) -> Vec<Tree> {
@@ -1147,8 +1714,8 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Message> {
     // another window, or not at all: finish every held press so the page
     // never keeps a button stuck down across the focus change.
     if let Event::Window(iced::window::Event::Unfocused) = event {
-      let pressed_buttons = tree.state.downcast_mut::<PressedButtons>();
-      for code in pressed_buttons.disarm_all() {
+      let viewport_state = tree.state.downcast_mut::<ViewportState>();
+      for code in viewport_state.pressed.disarm_all() {
         if let Some((x, y)) = release_coordinates(
           layout.bounds(),
           self.frame_width,
@@ -1185,13 +1752,15 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Message> {
     let Event::Mouse(mouse_event) = event else {
       return;
     };
-    let pressed_buttons = tree.state.downcast_mut::<PressedButtons>();
+    let viewport_state = tree.state.downcast_mut::<ViewportState>();
 
     // An armed release must pass the capture guard even when another widget
     // claimed the event: a button the page pressed has to be released there
     // too, wherever the cursor ended up.
     let armed_release = match mouse_event {
-      mouse::Event::ButtonReleased(button) => button_code(*button).is_some_and(|code| pressed_buttons.is_armed(code)),
+      mouse::Event::ButtonReleased(button) => {
+        button_code(*button).is_some_and(|code| viewport_state.pressed.is_armed(code))
+      }
       _ => false,
     };
     if shell.is_event_captured() && !armed_release {
@@ -1200,6 +1769,16 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Message> {
 
     match mouse_event {
       mouse::Event::CursorMoved { .. } => {
+        // Publish the window-absolute position so the app can anchor a
+        // context menu at the cursor. Only a changed position is published:
+        // iced delivers move events even when the pointer has not actually
+        // moved, and an unchanged position would otherwise fire every tick.
+        if let Some(position) = cursor.position()
+          && viewport_state.pointer != Some(position)
+        {
+          viewport_state.pointer = Some(position);
+          shell.publish(Message::PointerPosition(position));
+        }
         if let Some(position) = cursor.position_in(layout.bounds())
           && let Some((x, y)) = page_coordinates(layout.bounds(), self.frame_width, self.frame_height, position)
         {
@@ -1219,7 +1798,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Message> {
         let Some((x, y)) = page_coordinates(layout.bounds(), self.frame_width, self.frame_height, position) else {
           return;
         };
-        pressed_buttons.arm(code);
+        viewport_state.pressed.arm(code);
         shell.publish(Message::Input(InputEvent::Pointer {
           x,
           y,
@@ -1233,7 +1812,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Message> {
         };
         // Not armed: the gesture began somewhere else, so this is not a
         // release for the page to publish.
-        if !pressed_buttons.disarm(code) {
+        if !viewport_state.pressed.disarm(code) {
           return;
         }
         // The cursor may have left the displayed frame — or the viewport
@@ -1425,12 +2004,15 @@ fn release_coordinates(
 /// Only [`Status::Ignored`] events reach us: anything a widget claimed (the
 /// address bar's text field, a button) is left to that widget — that is the
 /// whole focus-routing story, typing goes to the focused control and to the
-/// page only when nothing else took the key. Input-method events travel the
-/// same road: iced's text fields capture their commits but leave preedit
-/// chatter uncaptured, so whether it belongs to the page is decided in
-/// [`App::update`] (see [`Message::InputMethod`]). Other non-keyboard events
-/// map to `None`; pointer input is handled by the [`Viewport`] widget
-/// instead.
+/// page only when nothing else took the key. Before forwarding, an uncaptured
+/// press is checked against the browser's shortcuts (see [`Shortcut`] and
+/// [`shortcut_for`]): a match becomes [`Message::Shortcut`] and never reaches
+/// the page. The matching release is suppressed by the same rule — see the
+/// [`KeyReleased`] arm. Input-method events travel the same road: iced's text
+/// fields capture their commits but leave preedit chatter uncaptured, so
+/// whether it belongs to the page is decided in [`App::update`] (see
+/// [`Message::InputMethod`]). Other non-keyboard events map to `None`;
+/// pointer input is handled by the [`Viewport`] widget instead.
 fn runtime_event_to_message(event: Event, status: Status, _window: iced::window::Id) -> Option<Message> {
   if status != Status::Ignored {
     return None;
@@ -1443,6 +2025,12 @@ fn runtime_event_to_message(event: Event, status: Status, _window: iced::window:
       repeat,
       ..
     }) => {
+      // A shortcut press is consumed here, not forwarded: the shell acts on
+      // it, the page never hears it. Repeats of a consumed shortcut stay
+      // consumed (the resolver re-matches the same identity every time).
+      if let Some(shortcut) = shortcut_for(&key, modifiers) {
+        return Some(Message::Shortcut(shortcut));
+      }
       let key = key_to_protocol(&key, text.as_deref())?;
       Some(Message::Input(InputEvent::Key {
         key,
@@ -1457,6 +2045,17 @@ fn runtime_event_to_message(event: Event, status: Status, _window: iced::window:
       modifiers,
       ..
     }) => {
+      // Suppress the release of a consumed press: if this identity would
+      // itself match a shortcut, its press was consumed too (the windowing
+      // system reports releases for combos it suppressed the text of — on
+      // Linux Ctrl combos still arrive with their raw character), so the
+      // page must not hear a release without its press. The check mirrors
+      // the press side's identity rules exactly, including the Shift rule:
+      // a consumed Ctrl+Shift+T press (base key "t", Ctrl|Shift) leaves no
+      // press for its bare-character release to pair with.
+      if release_consumed(&key, modifiers) {
+        return None;
+      }
       // Mirror the press side: Ctrl combos produce no text (base key on
       // both sides); everything else pressed as its produced text, which
       // `modified_key` mirrors. Mismatched spellings would leave Servo
@@ -1475,12 +2074,78 @@ fn runtime_event_to_message(event: Event, status: Status, _window: iced::window:
   }
 }
 
+/// Resolve an uncaptured key press against the browser's shortcut bindings.
+///
+/// Letters match on the character the key produced, lower-cased; Shift does
+/// not block a match (Ctrl+Shift+T opens a tab like Ctrl+T — every binding
+/// lives in Chrome or Firefox too). Tab and the arrows match their named
+/// keys. The primary modifier is Control, except on macOS where Command
+/// stands in for it (the windowing system reports Command as the logo key
+/// there). Alt+arrows carry no primary modifier at all — that keeps them off
+/// the page's own arrow handling while staying reachable.
+fn shortcut_for(key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
+  let primary = if cfg!(target_os = "macos") {
+    modifiers.logo()
+  } else {
+    modifiers.control()
+  };
+  match key {
+    Key::Character(character) => {
+      let c = character.chars().next()?;
+      // Only ASCII letters and digits can bind; anything else (accents,
+      // CJK, symbols) is the page's to type.
+      if !c.is_ascii() || !(c.is_ascii_alphabetic() || c.is_ascii_digit()) {
+        return None;
+      }
+      match c.to_ascii_lowercase() {
+        't' if primary => Some(Shortcut::NewTab),
+        'w' if primary => Some(Shortcut::CloseTab),
+        'r' if primary => Some(Shortcut::Reload),
+        '1'..='9' if primary => Some(Shortcut::SelectTabByIndex(c as u8 - b'0')),
+        _ => None,
+      }
+    }
+    Key::Named(Named::Tab) if primary && !modifiers.alt() => Some(if modifiers.shift() {
+      Shortcut::PreviousTab
+    } else {
+      Shortcut::NextTab
+    }),
+    Key::Named(Named::ArrowLeft) if modifiers.alt() && !primary => Some(Shortcut::GoBack),
+    Key::Named(Named::ArrowRight) if modifiers.alt() && !primary => Some(Shortcut::GoForward),
+    _ => None,
+  }
+}
+
+/// Whether a key *release* carries the identity of a consumed shortcut
+/// press — the release-side mirror of [`shortcut_for`]. The listener is a
+/// pure function with no app state, so pairing is decided by identity alone:
+/// if this release's own key-and-modifier identity matches a binding, its
+/// press carried the same identity and was consumed, so forwarding the
+/// release would leave the page hearing a release without its press.
+/// Everything else rides the wire: a plain letter typed with nothing held
+/// (its press was forwarded too), an unbound letter under any modifiers
+/// (also forwarded — Shift never blocks a character match, so Ctrl+Shift+A
+/// stays balanced), and named keys that are not bound.
+fn release_consumed(key: &Key, modifiers: Modifiers) -> bool {
+  // One case this cannot pair is a modifier released before its letter: the
+  // release then arrives bare, indistinguishable from typing the letter
+  // plainly. That release rides the wire — a lone release for a key whose
+  // press never reached the page is inert there, while swallowing bare
+  // letters would eat real typing.
+  shortcut_for(key, modifiers).is_some()
+}
+
 /// The protocol's key string for a key event: the text the key produced
-/// when there is any (so a shifted character arrives as its real
-/// character), otherwise the key itself. `None` for keys with neither
-/// (unidentified), which the caller drops.
+/// when it is a real character (so a shifted character arrives as its real
+/// character), otherwise the key itself. Produced text that is not a valid
+/// key string — control characters like Enter's "\r" or Backspace's
+/// "\u{8}", which the keyboard-types parser rejects — falls back to the key's
+/// own spelling instead of riding the wire unparseable, where the engine
+/// would drop it (and the page would never hear Enter or Backspace). `None`
+/// for keys with neither a character nor a name (unidentified), which the
+/// caller drops.
 fn key_to_protocol(key: &Key, produced_text: Option<&str>) -> Option<String> {
-  if let Some(text) = produced_text.filter(|text| !text.is_empty()) {
+  if let Some(text) = produced_text.filter(|text| is_key_string(text)) {
     return Some(text.to_string());
   }
   match key {
@@ -1488,6 +2153,16 @@ fn key_to_protocol(key: &Key, produced_text: Option<&str>) -> Option<String> {
     Key::Character(character) if !character.is_empty() => Some(character.to_string()),
     Key::Character(_) | Key::Unidentified => None,
   }
+}
+
+/// Whether a string is a keyboard-types key string: all non-control
+/// characters, and at most one ASCII character (so "a" qualifies, "AA" and
+/// "\r" do not). Mirrors keyboard-types' own gate in `Key::from_str` — the
+/// same rule that decides whether the adapter can parse what the shell
+/// sends, so checking it here is what keeps press and release paired and
+/// parseable on both ends.
+fn is_key_string(text: &str) -> bool {
+  !text.is_empty() && text.chars().all(|c| !c.is_control()) && text.chars().skip(1).all(|c| !c.is_ascii())
 }
 
 /// Named keys travel under their debug name, which is the keyboard-types

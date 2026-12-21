@@ -45,7 +45,7 @@ use std::rc::Rc;
 use dpi::PhysicalSize;
 use euclid::Point2D;
 use servo::{
-  AuthenticationRequest, Code, CompositionEvent, CompositionState, ConsoleLogLevel, CreateNewWebViewRequest,
+  AuthenticationRequest, Code, CompositionEvent, CompositionState, ConsoleLogLevel, CreateNewWebViewRequest, Cursor,
   DeviceIntPoint, DeviceIntRect, EmbedderControl, EmbedderControlId, EventLoopWaker, Image, ImeEvent as ServoImeEvent,
   InputEvent as ServoInputEvent, InputEventId, InputEventResult, KeyState, KeyboardEvent, LoadStatus, Location,
   MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState, Modifiers, MouseButton, MouseButtonAction,
@@ -527,6 +527,141 @@ impl NotificationIds {
   }
 }
 
+/// Map one of Servo's context-menu items onto the protocol's shape.
+///
+/// `None` for the editing actions (cut/copy/paste/select-all): this build
+/// has no clipboard seam for them to ride (the protocol's
+/// [`browser_protocol::ContextMenuAction`] deliberately excludes them — see
+/// `docs/explanation/architecture.md#known-gaps`), and a menu item that
+/// cannot do its job must not be drawn. Separators pass through as-is.
+fn map_context_menu_item(item: &servo::ContextMenuItem) -> Option<browser_protocol::ContextMenuItem> {
+  match item {
+    servo::ContextMenuItem::Item { label, action, enabled } => Some(browser_protocol::ContextMenuItem::Item {
+      label: label.clone(),
+      action: map_context_menu_action(*action)?,
+      enabled: *enabled,
+    }),
+    servo::ContextMenuItem::Separator => Some(browser_protocol::ContextMenuItem::Separator),
+  }
+}
+
+/// Map a Servo context-menu action onto the protocol's. `None` for the
+/// editing actions — the same exclusion as [`map_context_menu_item`]. The
+/// catch-all keeps a Servo version bump from breaking the build on an action
+/// rowser never intends to map.
+fn map_context_menu_action(action: servo::ContextMenuAction) -> Option<browser_protocol::ContextMenuAction> {
+  match action {
+    servo::ContextMenuAction::GoBack => Some(browser_protocol::ContextMenuAction::GoBack),
+    servo::ContextMenuAction::GoForward => Some(browser_protocol::ContextMenuAction::GoForward),
+    servo::ContextMenuAction::Reload => Some(browser_protocol::ContextMenuAction::Reload),
+    servo::ContextMenuAction::CopyLink => Some(browser_protocol::ContextMenuAction::CopyLink),
+    servo::ContextMenuAction::OpenLinkInNewWebView => Some(browser_protocol::ContextMenuAction::OpenLinkInNewTab),
+    servo::ContextMenuAction::CopyImageLink => Some(browser_protocol::ContextMenuAction::CopyImageLink),
+    servo::ContextMenuAction::OpenImageInNewView => Some(browser_protocol::ContextMenuAction::OpenImageInNewTab),
+    // Editing actions: no clipboard seam in this build (see docs).
+    servo::ContextMenuAction::Cut
+    | servo::ContextMenuAction::Copy
+    | servo::ContextMenuAction::Paste
+    | servo::ContextMenuAction::SelectAll => None,
+  }
+}
+
+/// Map a protocol context-menu action back onto Servo's. The editing
+/// actions never arrive here — they were filtered out of the announced menu
+/// (see [`map_context_menu_item`]) — so every wire variant has a direct
+/// counterpart. Names differ only where Servo says "view" and the protocol
+/// says "tab". The reverse of [`map_context_menu_action`].
+fn servo_context_menu_action(action: browser_protocol::ContextMenuAction) -> servo::ContextMenuAction {
+  match action {
+    browser_protocol::ContextMenuAction::GoBack => servo::ContextMenuAction::GoBack,
+    browser_protocol::ContextMenuAction::GoForward => servo::ContextMenuAction::GoForward,
+    browser_protocol::ContextMenuAction::Reload => servo::ContextMenuAction::Reload,
+    browser_protocol::ContextMenuAction::CopyLink => servo::ContextMenuAction::CopyLink,
+    browser_protocol::ContextMenuAction::OpenLinkInNewTab => servo::ContextMenuAction::OpenLinkInNewWebView,
+    browser_protocol::ContextMenuAction::CopyImageLink => servo::ContextMenuAction::CopyImageLink,
+    browser_protocol::ContextMenuAction::OpenImageInNewTab => servo::ContextMenuAction::OpenImageInNewView,
+  }
+}
+
+/// The context menu each view currently holds open, by view id. At most
+/// one per view: Servo replaces an open menu with the newest one (hiding the
+/// old control first — `hide_embedder_control` matches it here), so holding
+/// a second would leave a stale answer able to act on a control the engine
+/// no longer holds. The wire id is allocated per view, monotonic for the
+/// life of the view; Servo's own control id never crosses the seam. Pruned
+/// when the view closes.
+#[derive(Default)]
+struct MenuStore {
+  /// The next wire id to allocate per view (absent means none allocated
+  /// yet); monotonic for the life of the view so a recycled id can never
+  /// meet a stale answer. Pruned with the view.
+  next_menu_id: HashMap<ViewId, u64>,
+  /// The menu held per view, keyed by view id (a view holds at most one).
+  held: HashMap<ViewId, HeldMenu>,
+}
+
+/// One held context menu: its wire id and the Servo control, which is
+/// answered (`select`) or dismissed (`dismiss`) when the broker decides, or
+/// dropped when the view closes — whose Drop semantics resolve every path
+/// (a drop answers "no selection", never a hang).
+struct HeldMenu {
+  /// The adapter-allocated wire id: monotonic per view, meaningful only
+  /// alongside the view id.
+  menu_id: u64,
+  /// The Servo control itself, held until answered: dropping it dismisses
+  /// through Servo's Drop semantics.
+  control: EmbedderControl,
+}
+
+impl MenuStore {
+  /// Allocate the next wire id for `view` and hold the menu under it.
+  /// `None` only on id-space exhaustion — unreachable in practice, but
+  /// checked rather than wrapped so a recycled id can never meet a stale
+  /// answer; the caller drops the control (a drop dismisses, never hangs).
+  fn hold(&mut self, view: ViewId, control: EmbedderControl) -> Option<u64> {
+    let counter = self.next_menu_id.entry(view).or_insert(0);
+    let menu_id = counter.checked_add(1)?;
+    *counter = menu_id;
+    // A second open for the same view supersedes the first: drop the old
+    // control (its Drop answers "no selection"), matching what Servo's own
+    // replace path does.
+    self.held.insert(view, HeldMenu { menu_id, control });
+    Some(menu_id)
+  }
+
+  /// Take the control held under `menu_id` and remove it. `None` when
+  /// nothing matched: the answer was stale (unknown view, a superseded
+  /// menu's id, or an already-answered one).
+  fn take(&mut self, view: ViewId, menu_id: u64) -> Option<EmbedderControl> {
+    let held = self.held.get(&view)?;
+    if held.menu_id != menu_id {
+      return None;
+    }
+    self.held.remove(&view).map(|held| held.control)
+  }
+
+  /// Withdraw the menu held under `control_id`: take it out of the store
+  /// and return its wire id with the control, for the caller to drop (Drop
+  /// semantics dismiss it) and announce. `None` when the view holds nothing
+  /// under that control — an unheld control or a stale withdrawal.
+  fn take_by_control(&mut self, view: ViewId, control_id: EmbedderControlId) -> Option<(u64, EmbedderControl)> {
+    let held = self.held.get(&view)?;
+    if held.control.id() != control_id {
+      return None;
+    }
+    self.held.remove(&view).map(|held| (held.menu_id, held.control))
+  }
+
+  /// Discard `view`'s menu — the view is gone, so its menu can never be
+  /// answered. The control comes back for the caller to drop (a drop
+  /// dismisses it; nothing hangs). The id counter goes with it, keeping the
+  /// per-view state bounded with the rest.
+  fn forget_view(&mut self, view: ViewId) -> Option<EmbedderControl> {
+    self.next_menu_id.remove(&view);
+    self.held.remove(&view).map(|held| held.control)
+  }
+}
+
 /// The outcome of answering a held JavaScript dialog (see
 /// [`EngineDelegate::resolve_dialog`]).
 enum DialogResolve {
@@ -594,6 +729,11 @@ pub(crate) struct EngineDelegate {
   /// them (`hide_embedder_control`), or the view closes (see
   /// [`DialogStore`]).
   pending_dialogs: RefCell<DialogStore<EmbedderControl, EmbedderControlId>>,
+  /// Context menus open over views awaiting the broker's decision, held
+  /// per view until `ContextMenuAction`/`ContextMenuDismissed` answers them,
+  /// the engine withdraws one (`hide_embedder_control`), or the view closes
+  /// (see [`MenuStore`]).
+  pending_menus: RefCell<MenuStore>,
   /// The input-method control each view currently has shown, by view id.
   /// Servo shows the control when an editable element takes focus and hides
   /// it on blur; the map is how `hide_embedder_control` recognizes "this is
@@ -628,6 +768,39 @@ impl WebViewDelegate for EngineDelegate {
         title: title.unwrap_or_default(),
       });
     }
+  }
+
+  fn notify_status_text_changed(&self, webview: WebView, status: Option<String>) {
+    if let Some(id) = self.lookup(&webview) {
+      // Servo dedupes at the source (`set_status_text` returns early on an
+      // unchanged value), so no adapter-side dedup map is needed here.
+      // The text is content-supplied: log the size only, never the text.
+      let text = status.unwrap_or_default();
+      log::debug!("view {id}: status text changed ({} bytes)", text.len());
+      self.push(Event::StatusTextChanged { id, text });
+    }
+  }
+
+  fn notify_fullscreen_state_changed(&self, webview: WebView, fullscreen: bool) {
+    if let Some(id) = self.lookup(&webview) {
+      // Servo forwards this unconditionally; the bool is the whole truth —
+      // there is no getter to query afterwards.
+      log::debug!("view {id}: fullscreen state {fullscreen}");
+      self.push(Event::FullscreenChanged { id, fullscreen });
+    }
+  }
+
+  fn notify_cursor_changed(&self, _webview: WebView, _cursor: Cursor) {
+    // Deliberately not driven: the shells have no window-cursor API to
+    // render with (iced 0.14 exposes no cursor surface at all), and a
+    // ~37-variant cursor enum on the wire that nothing can act on would be
+    // a capability that cannot do its job. Revisit when a shell grows one.
+  }
+
+  fn notify_animating_changed(&self, _webview: WebView, _animating: bool) {
+    // Deliberately a no-op: Servo asks embedders to keep spinning while
+    // content animates, and `run` already spins on every iteration with a
+    // paint after each one. There is no spinner UI here to drive.
   }
 
   fn notify_favicon_changed(&self, webview: WebView) {
@@ -823,6 +996,11 @@ impl WebViewDelegate for EngineDelegate {
       if !forgotten_dialogs.is_empty() {
         log::debug!("view {id}: dropped {} held dialog(s) on close", forgotten_dialogs.len());
       }
+      // Same for a held menu: dropping it dismisses through Servo's Drop
+      // semantics ("no selection") — never a hang.
+      if self.pending_menus.borrow_mut().forget_view(id).is_some() {
+        log::debug!("view {id}: dropped the held menu on close");
+      }
       // The view's input-method record: a closed view has no IME context,
       // and there is nothing to announce about it. Drop it so the map stays
       // bounded with the other per-view state.
@@ -965,14 +1143,22 @@ impl WebViewDelegate for EngineDelegate {
   }
 
   fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
-    // Two kinds of control ride this seam into rowser's policy: input
+    // Three kinds of control ride this seam into rowser's policy: input
     // methods (an editable element took focus — see `note_input_method_
-    // shown`) and script dialogs (`alert`/`confirm`/`prompt`). Every other
-    // control — select/color/file pickers, context menus, tooltips — is left
-    // to Servo's default: the catch-all drops it at scope end, exactly what
-    // the trait's empty-body default does.
+    // shown`), context menus (a right-click on web content — see
+    // `note_context_menu_shown`), and script dialogs (`alert`/`confirm`/
+    // `prompt`). Every other control — select/color/file pickers, tooltips
+    // — is left to Servo's default: the catch-all drops it at scope end,
+    // exactly what the trait's empty-body default does.
     if let EmbedderControl::InputMethod(input_method) = &control {
       self.note_input_method_shown(&webview, input_method.id());
+      return;
+    }
+    // The menu path takes ownership of the control: the store holds it until
+    // the shell answers, and Servo's Drop semantics resolve every path that
+    // cannot reach an answer (a drop dismisses — never a hang).
+    if let EmbedderControl::ContextMenu(menu) = control {
+      self.note_context_menu_shown(&webview, menu);
       return;
     }
     let (kind, message, default_value) = match &control {
@@ -1045,6 +1231,17 @@ impl WebViewDelegate for EngineDelegate {
       self.push(Event::ImeContext { id, focused: false });
       return;
     }
+    // For a held menu, withdrawal means the engine no longer holds it (a
+    // newer menu replaced it, or navigation destroyed it): no answer is
+    // coming or needed. Forget it and tell the broker so shells drop any UI
+    // they raised for it.
+    let superseded = self.pending_menus.borrow_mut().take_by_control(id, control_id);
+    if let Some((menu_id, _)) = superseded {
+      log::debug!("view {id}: menu {menu_id} withdrawn by the engine");
+      // Dropping the control resolves it through Servo's Drop semantics
+      // ("no selection") — never a hang.
+      self.push(Event::ContextMenuDismissed { id, menu_id });
+    }
     // For a held dialog, withdrawal means its context is gone (navigation
     // destroyed it, or Servo hid the control): no answer is coming or
     // needed — the dialog's own Drop semantics have resolved it. Forget it
@@ -1079,6 +1276,77 @@ impl EngineDelegate {
       log::debug!("view {id}: editable element focused; offering the input method");
       self.push(Event::ImeContext { id, focused: true });
     }
+  }
+
+  /// Record that the engine opened a context menu for `webview` and announce
+  /// it to the broker. The menu is held until the shell answers it (a
+  /// selection or a dismissal) or the engine withdraws it; Servo replaces an
+  /// open menu with the newest one, so a second open supersedes the first
+  /// (its control drops, which dismisses through Servo's Drop semantics).
+  /// The editing actions (copy/cut/paste/select-all) are filtered out: this
+  /// build has no clipboard seam for them to ride (see `docs/explanation/
+  /// architecture.md#known-gaps`), and a menu item that cannot do its job
+  /// must not be drawn.
+  fn note_context_menu_shown(&self, webview: &WebView, menu: servo::ContextMenu) {
+    let Some(id) = self.lookup(webview) else {
+      // The callback raced with teardown (or named a view that never
+      // existed): there is nothing to correlate the menu with. Dropping the
+      // control resolves it ("no selection") — never a hang.
+      return;
+    };
+    let items: Vec<browser_protocol::ContextMenuItem> = menu.items().iter().filter_map(map_context_menu_item).collect();
+    // Every item was an editing action: nothing drawable remains, so the
+    // menu is dismissed rather than announced empty. Dropping the control
+    // resolves it ("no selection") — never a hang.
+    if items.is_empty() {
+      log::debug!("view {id}: context menu had no draw-able items; dismissing");
+      return;
+    }
+    let Some(menu_id) = self
+      .pending_menus
+      .borrow_mut()
+      .hold(id, EmbedderControl::ContextMenu(menu))
+    else {
+      // Id-space exhaustion: drop rather than wrap (see `MenuStore::hold`);
+      // dropping dismisses the menu — never a hang.
+      log::warn!("view {id}: menu id space exhausted; dismissing the menu");
+      return;
+    };
+    // Sparse log: ids and counts only — labels are engine-authored text
+    // (page titles and URLs among them) and may carry anything.
+    log::debug!("view {id}: menu {menu_id} opened ({} items)", items.len());
+    self.push(Event::ContextMenuOpened { id, menu_id, items });
+  }
+
+  /// Answer the view's held menu with the broker's selection: take the
+  /// control and select through it. A stale id changes nothing; every wire
+  /// action has an engine counterpart (see [`servo_context_menu_action`]),
+  /// so nothing here can refuse — the engine re-checks applicability on
+  /// receipt regardless.
+  fn resolve_menu(&self, view: ViewId, menu_id: u64, action: browser_protocol::ContextMenuAction) -> bool {
+    let Some(control) = self.pending_menus.borrow_mut().take(view, menu_id) else {
+      return false;
+    };
+    match control {
+      EmbedderControl::ContextMenu(menu) => menu.select(servo_context_menu_action(action)),
+      // Unreachable: only menus are ever held.
+      other => drop(other),
+    }
+    true
+  }
+
+  /// Dismiss the view's held menu with no selection: take the control and
+  /// dismiss through it. A stale id changes nothing.
+  fn dismiss_menu(&self, view: ViewId, menu_id: u64) -> bool {
+    let Some(control) = self.pending_menus.borrow_mut().take(view, menu_id) else {
+      return false;
+    };
+    match control {
+      EmbedderControl::ContextMenu(menu) => menu.dismiss(),
+      // Unreachable: only menus are ever held.
+      other => drop(other),
+    }
+    true
   }
 
   /// Report a view's current back/forward availability to the broker,
@@ -1356,6 +1624,7 @@ pub fn run(
     pending_permissions: RefCell::new(PermissionStore::default()),
     pending_authentications: RefCell::new(AuthenticationStore::default()),
     pending_dialogs: RefCell::new(DialogStore::default()),
+    pending_menus: RefCell::new(MenuStore::default()),
     ime_controls: RefCell::new(HashMap::new()),
     history_state: RefCell::new(HashMap::new()),
     notification_ids: RefCell::new(NotificationIds::default()),
@@ -1831,6 +2100,11 @@ fn handle_command(
       if !forgotten_dialogs.is_empty() {
         log::debug!("view {id}: dropped {} held dialog(s) on close", forgotten_dialogs.len());
       }
+      // Same for a held menu: dropping it dismisses through Servo's Drop
+      // semantics ("no selection") — see `notify_closed`.
+      if delegate.pending_menus.borrow_mut().forget_view(id).is_some() {
+        log::debug!("view {id}: dropped the held menu on close");
+      }
       // And the view's input-method record, availability record, and
       // notification id counter, so the per-view state stays bounded.
       delegate.ime_controls.borrow_mut().remove(&id);
@@ -1973,6 +2247,23 @@ fn handle_command(
         }
       }
     }
+    // The broker answered a context menu content raised: select or dismiss
+    // the held control. A stale id changes nothing — sparse logging only;
+    // no menu field (labels) ever rides a log line.
+    Command::ContextMenuAction { id, menu_id, action } => {
+      if delegate.resolve_menu(id, menu_id, action) {
+        log::info!("view {id}: answered menu {menu_id}");
+      } else {
+        log::debug!("view {id}: menu answer found nothing pending");
+      }
+    }
+    Command::ContextMenuDismissed { id, menu_id } => {
+      if delegate.dismiss_menu(id, menu_id) {
+        log::info!("view {id}: dismissed menu {menu_id}");
+      } else {
+        log::debug!("view {id}: menu dismissal found nothing pending");
+      }
+    }
   }
 }
 
@@ -2031,6 +2322,17 @@ fn servo_input_event(event: &browser_protocol::InputEvent) -> Option<ServoInputE
       delta_y,
       lines,
     } => {
+      // X11 wheel buttons emit LineDelta(0, ±1) per notch (winit's X11
+      // backend), so a raw line delta would reach the page as ~1px of
+      // scroll. Every embedder scales line deltas to pixels first —
+      // Servo's own winit example multiplies by 76, a typical font line
+      // height — and keeps the mode tag, which is mirrored here one-for-one.
+      const LINE_HEIGHT: f64 = 76.0;
+      let (x_delta, y_delta) = if *lines {
+        (*delta_x * LINE_HEIGHT, *delta_y * LINE_HEIGHT)
+      } else {
+        (*delta_x, *delta_y)
+      };
       let mode = if *lines {
         WheelMode::DeltaLine
       } else {
@@ -2040,8 +2342,8 @@ fn servo_input_event(event: &browser_protocol::InputEvent) -> Option<ServoInputE
       // events, so Servo's shift-to-horizontal swap never triggers here.
       Some(ServoInputEvent::Wheel(WheelEvent::new(
         WheelDelta {
-          x: *delta_x,
-          y: *delta_y,
+          x: x_delta,
+          y: y_delta,
           z: 0.0,
           mode,
         },

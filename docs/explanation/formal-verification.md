@@ -182,8 +182,12 @@ consumable:
   explicit in the contract itself.
 
 Not yet proven: the tab lifecycle, `alloc_view_id`'s never-recycle property
-(a trace property rather than a per-call one), and the sandbox validators
-(conditional on Verus slice support, per ADR-0013).
+(a trace property rather than a per-call one), the sandbox validators
+(conditional on Verus slice support, per ADR-0013), and the broker's held-
+request maps (dialogs, context menus, authentications): those are
+single-slot record/resolve shapes with no cross-record invariant to state,
+so the permission FSM — the one place a wrong transition silently mis-
+authorises content — stays the verified surface until another earns a spec.
 
 The pilot settled the crate's iterator question along the way: vstd specs
 collections at the index level, so the proofs mirror the FSM with explicit

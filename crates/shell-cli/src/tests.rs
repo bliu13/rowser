@@ -48,6 +48,49 @@ fn pump_applies_url_and_title_for_known_tabs() {
   assert_eq!(tab.title, "Moved");
 }
 
+/// The minor signals ride the same path: status text lands on the tab for
+/// the `tabs` listing, and the fullscreen bit is recorded in broker state.
+#[test]
+fn pump_records_minor_signals_for_known_tabs() {
+  let (mut shell, _commands, _events_tx) = harness(
+    seeded_state(),
+    vec![
+      browser_protocol::Event::StatusTextChanged {
+        id: 0,
+        text: "https://moved.example/".into(),
+      },
+      browser_protocol::Event::FullscreenChanged {
+        id: 0,
+        fullscreen: true,
+      },
+    ],
+  );
+  shell.pump_events();
+  let tab = shell.tab(0).expect("tab");
+  assert_eq!(tab.status_text, "https://moved.example/");
+  assert!(tab.fullscreen);
+
+  // Both signals also carry the rest state: an emptied status and leaving
+  // fullscreen must apply like any other update.
+  let (mut shell, _commands, _events_tx) = harness(
+    seeded_state(),
+    vec![
+      browser_protocol::Event::StatusTextChanged {
+        id: 0,
+        text: String::new(),
+      },
+      browser_protocol::Event::FullscreenChanged {
+        id: 0,
+        fullscreen: false,
+      },
+    ],
+  );
+  shell.pump_events();
+  let tab = shell.tab(0).expect("tab");
+  assert!(tab.status_text.is_empty());
+  assert!(!tab.fullscreen);
+}
+
 /// The pump must not drop load-state events on the floor: mapping states to
 /// outcomes is browser-core's policy (pinned by its own tests), but broker
 /// state has to learn how each load ended — a dropped event would leave the
@@ -109,11 +152,25 @@ fn hostile_events_are_dropped() {
         id: 0,
         url: "x".repeat((browser_sandbox::LIMITS.max_string + 1) as usize),
       },
+      browser_protocol::Event::StatusTextChanged {
+        id: 9_999,
+        text: "https://evil.example/".into(),
+      },
+      browser_protocol::Event::StatusTextChanged {
+        id: 0,
+        text: "x".repeat((browser_sandbox::LIMITS.max_string + 1) as usize),
+      },
+      browser_protocol::Event::FullscreenChanged {
+        id: 9_999,
+        fullscreen: true,
+      },
     ],
   );
   shell.pump_events();
   let tab = shell.tab(0).expect("tab");
   assert_eq!(tab.url, "https://known.example", "hostile event applied");
+  assert!(tab.status_text.is_empty(), "hostile status text applied");
+  assert!(!tab.fullscreen, "hostile fullscreen event applied");
 }
 
 /// A dead engine (its command receiver gone) must not swallow commands in
@@ -749,4 +806,163 @@ fn shutdown_joins_a_live_worker() {
   let mut shell = ConsoleShell::new();
   shell.open_tab("https://example.com").expect("navigable URL opens");
   shell.shutdown();
+}
+
+/// A menu content opened is held on the tab and its arrival buffered for the
+/// binary's stdout report: the menu asks for a selection or a dismissal, so
+/// silence would leave it invisible. The buffer carries ids and the item
+/// count — never the labels — and clears on drain so each report reaches
+/// stdout exactly once.
+#[test]
+fn menu_arrivals_are_held_and_buffered_for_the_binary() {
+  let (mut shell, _commands, _events_tx) = harness(
+    seeded_state(),
+    vec![browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 7,
+      items: vec![
+        browser_protocol::ContextMenuItem::Item {
+          label: "Open link in new tab".into(),
+          action: browser_protocol::ContextMenuAction::OpenLinkInNewTab,
+          enabled: true,
+        },
+        browser_protocol::ContextMenuItem::Separator,
+      ],
+    }],
+  );
+  shell.pump_events();
+
+  let menu = shell.pending_menu(0).expect("menu held");
+  assert_eq!(menu.menu_id, 7);
+  assert_eq!(menu.items.len(), 2);
+
+  assert_eq!(shell.take_menu_reports(), vec![(0, 7, 2)]);
+  assert!(shell.take_menu_reports().is_empty(), "the drain clears the buffer");
+}
+
+/// A menu for a view this broker never issued is dropped by validation: it
+/// reaches neither the tab nor the stdout report.
+#[test]
+fn menu_arrivals_for_unknown_views_are_never_held_or_reported() {
+  let (mut shell, _commands, _events_tx) = harness(
+    seeded_state(),
+    vec![browser_protocol::Event::ContextMenuOpened {
+      id: 9_999,
+      menu_id: 1,
+      items: vec![browser_protocol::ContextMenuItem::Separator],
+    }],
+  );
+  shell.pump_events();
+  assert!(shell.pending_menu(9_999).is_none());
+  assert!(shell.take_menu_reports().is_empty());
+}
+
+/// The answer rides the wire in exactly one shape per choice: a selection is
+/// `ContextMenuAction`, a dismissal (no selection) is
+/// `ContextMenuDismissed`. Only a held menu answers — a spent id, another
+/// tab's menu, and a newer menu's stale id all change nothing.
+#[test]
+fn menu_answers_ride_the_wire_only_for_held_menus() {
+  let (mut shell, commands, _events_tx) = harness(
+    seeded_state(),
+    vec![browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 3,
+      items: vec![browser_protocol::ContextMenuItem::Item {
+        label: "Back".into(),
+        action: browser_protocol::ContextMenuAction::GoBack,
+        enabled: true,
+      }],
+    }],
+  );
+  shell.pump_events();
+
+  // A selection: the action rides with the ids.
+  assert!(shell.resolve_menu(0, 3, Some(browser_protocol::ContextMenuAction::Reload)));
+  match commands.try_recv().expect("menu command") {
+    Command::ContextMenuAction { id, menu_id, action } => {
+      assert_eq!((id, menu_id), (0, 3));
+      assert_eq!(action, browser_protocol::ContextMenuAction::Reload);
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // The spent id is stale: nothing held under it, nothing sent.
+  assert!(!shell.resolve_menu(0, 3, Some(browser_protocol::ContextMenuAction::GoBack)));
+  assert!(commands.try_recv().is_err(), "a stale answer sends nothing");
+
+  // A fresh menu takes a dismissal — `None` rides as the dismissal command.
+  let (mut shell, commands, _events_tx) = harness(
+    seeded_state(),
+    vec![browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 4,
+      items: vec![browser_protocol::ContextMenuItem::Separator],
+    }],
+  );
+  shell.pump_events();
+  assert!(shell.resolve_menu(0, 4, None));
+  match commands.try_recv().expect("menu command") {
+    Command::ContextMenuDismissed { id, menu_id } => assert_eq!((id, menu_id), (0, 4)),
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // An answer naming a different menu id is stale even though a menu is held.
+  let (mut shell, commands, _events_tx) = harness(
+    seeded_state(),
+    vec![browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 5,
+      items: vec![browser_protocol::ContextMenuItem::Separator],
+    }],
+  );
+  shell.pump_events();
+  assert!(!shell.resolve_menu(0, 99, None));
+  assert!(commands.try_recv().is_err(), "a mismatched id sends nothing");
+
+  // An unknown tab holds nothing to answer.
+  assert!(!shell.resolve_menu(9_999, 1, None));
+  assert!(commands.try_recv().is_err(), "an unknown tab sends nothing");
+}
+
+/// The engine's withdrawal forgets the record without touching the wire: its
+/// drop semantics already resolved the menu ("no selection"), so there is
+/// nothing left to answer. A late answer for the dismissed id finds nothing
+/// held, and a dismissal notice for an unknown view changes nothing.
+#[test]
+fn menu_withdrawal_forgets_the_record_without_a_command() {
+  let (mut shell, commands, _events_tx) = harness(
+    seeded_state(),
+    vec![
+      browser_protocol::Event::ContextMenuOpened {
+        id: 0,
+        menu_id: 6,
+        items: vec![browser_protocol::ContextMenuItem::Separator],
+      },
+      browser_protocol::Event::ContextMenuDismissed { id: 0, menu_id: 6 },
+      // The same notice again for a view this broker never issued.
+      browser_protocol::Event::ContextMenuDismissed { id: 9_999, menu_id: 1 },
+    ],
+  );
+  shell.pump_events();
+  assert!(shell.pending_menu(0).is_none());
+  assert!(commands.try_recv().is_err(), "a withdrawal carries no answer");
+  // A late answer for the withdrawn id is stale.
+  assert!(!shell.resolve_menu(0, 6, Some(browser_protocol::ContextMenuAction::GoBack)));
+  assert!(commands.try_recv().is_err());
+}
+
+/// The stdout line shape is pinned: `[tab <id>] content opened context menu
+/// <menu id> (<n> items); ...`. The ids and the count ride the line; the
+/// labels never do — they belong to `pending <id>` where the user reads them.
+#[test]
+fn menu_report_format_is_pinned() {
+  assert_eq!(
+    format_menu_report(3, 7, 2),
+    "[tab 3] content opened context menu 7 (2 items); answer with `menu 3 <action>` or dismiss it (see `pending 3`)"
+  );
+  assert_eq!(
+    format_menu_report(0, 1, 0),
+    "[tab 0] content opened context menu 1 (0 items); answer with `menu 0 <action>` or dismiss it (see `pending 0`)"
+  );
 }

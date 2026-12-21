@@ -23,6 +23,18 @@ fn new_tabs_start_without_history_steps() {
   assert!(!tab.can_go_forward);
 }
 
+/// New tabs start with no status text and windowed — the rest states the
+/// status line and fullscreen handling render on; both signals arrive from
+/// the engine via `Event::StatusTextChanged` and `Event::FullscreenChanged`.
+#[test]
+fn new_tabs_start_without_status_text_and_windowed() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+  let tab = state.tab(id).expect("tab exists");
+  assert!(tab.status_text.is_empty());
+  assert!(!tab.fullscreen);
+}
+
 #[test]
 fn cannot_grant_to_an_unknown_tab() {
   let mut state = BrowserState::default();
@@ -736,6 +748,91 @@ fn closing_a_tab_drops_its_pending_dialogs() {
   state.request_dialog(id, 1, DialogKind::Alert, "one".into(), String::new());
   state.close_tab(id);
   assert_eq!(state.pending_dialogs(id).count(), 0);
+}
+
+/// A new tab holds no menu: the menu slot starts empty.
+#[test]
+fn new_tabs_start_without_menus() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+  assert!(state.menu(id).is_none());
+}
+
+/// A menu is recorded per tab, and a second open supersedes the first —
+/// Servo replaces an open menu with the newest one, so keeping both would
+/// let a stale menu's answer act on a control the engine no longer holds.
+#[test]
+fn menus_are_per_tab_and_newest_wins() {
+  let mut state = BrowserState::default();
+  let a = state.new_tab("https://a.example".into());
+  let b = state.new_tab("https://b.example".into());
+
+  assert!(state.open_menu(a, 1, vec![ContextMenuItem::Separator]));
+  assert!(state.open_menu(b, 1, vec![ContextMenuItem::Separator]));
+  assert_eq!(state.menu(a).expect("a holds a menu").menu_id, 1);
+  assert_eq!(state.menu(b).expect("b holds a menu").menu_id, 1);
+
+  // A second open on the same tab supersedes the first.
+  assert!(state.open_menu(a, 2, vec![ContextMenuItem::Separator]));
+  assert_eq!(state.menu(a).expect("a holds a menu").menu_id, 2);
+}
+
+/// Content cannot mint held menus by naming a view it was not given.
+#[test]
+fn menu_opens_for_unknown_tabs_are_refused() {
+  let mut state = BrowserState::default();
+  assert!(!state.open_menu(404, 1, vec![ContextMenuItem::Separator]));
+  assert!(state.menu(404).is_none());
+}
+
+/// Resolving returns the record and removes it — there is no post-menu
+/// state — while a stale id or unknown view reports `None` without touching
+/// anything. A resolve by a superseded menu's id misses: only the menu the
+/// broker still holds can be answered.
+#[test]
+fn resolving_a_menu_removes_it_and_stale_ids_are_none() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+  state.open_menu(id, 1, vec![ContextMenuItem::Separator]);
+
+  // A superseded menu's id no longer resolves.
+  assert!(state.open_menu(id, 2, vec![ContextMenuItem::Separator]));
+  assert!(state.resolve_menu(id, 1).is_none());
+  assert!(state.menu(id).is_some());
+
+  let resolved = state.resolve_menu(id, 2).expect("live menu");
+  assert_eq!(resolved.menu_id, 2);
+  assert!(state.menu(id).is_none());
+  // A second resolve for the same id is stale.
+  assert!(state.resolve_menu(id, 2).is_none());
+  // Nothing was ever held for an unknown view.
+  assert!(state.resolve_menu(404, 1).is_none());
+}
+
+/// Menus resolve per tab: answering one tab's menu does not touch another
+/// tab's, even at the same id.
+#[test]
+fn resolving_one_tabs_menu_does_not_touch_another() {
+  let mut state = BrowserState::default();
+  let a = state.new_tab("https://a.example".into());
+  let b = state.new_tab("https://b.example".into());
+  state.open_menu(a, 1, vec![ContextMenuItem::Separator]);
+  state.open_menu(b, 1, vec![ContextMenuItem::Separator]);
+
+  assert!(state.resolve_menu(a, 1).is_some());
+  assert!(state.menu(a).is_none());
+  assert!(state.menu(b).is_some());
+}
+
+/// Closing a tab drops its held menu with it — the same cleanup dialogs and
+/// authentications get: an answer for a dead tab's menu is stale.
+#[test]
+fn closing_a_tab_drops_its_menu() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+  state.open_menu(id, 1, vec![ContextMenuItem::Separator]);
+  state.close_tab(id);
+  assert!(state.menu(id).is_none());
 }
 
 /// A new tab has no focused editable element: the input method is offered

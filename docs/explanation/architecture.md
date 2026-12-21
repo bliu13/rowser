@@ -223,3 +223,29 @@ This section records rowser-side and platform status only.
   wired through the protocol but unverified — position state is deferred
   until a seek UI needs it, and the iced shell stores the per-tab snapshot
   without rendering it yet.
+- Cursor shape and animation indicators reach the broker as nothing: the
+  shells have no window-cursor API to render with (iced 0.14 exposes none),
+  and Servo's "keep spinning while content animates" contract is already met
+  by the per-iteration paint loop, so the adapter records both as deliberate
+  no-ops rather than carrying a wire enum nobody can act on.
+- Fullscreen state is recorded per tab, but no shell drives the OS window's
+  mode yet: the windowed UI tracks no window id, and taking that decision is
+  deferred (see [shell-engine-integration.md](shell-engine-integration.md)).
+- Context menus cross the seam, but Servo's editing actions (copy/cut/paste/
+  select-all) are filtered out of the announced menu: this build has no
+  clipboard seam for them to ride (the same reason `ClipboardRead` never
+  joined the permission list — see
+  [add-a-permission.md](../how-to/add-a-permission.md)), and a menu item
+  that cannot do its job must not be drawn. A menu whose every item is an
+  editing action is dismissed rather than announced empty.
+- Servo 0.9 exposes no DevTools surface at all — no inspector protocol, no
+  console-history query, no DOM tree over the seam — so there is nothing to
+  build a "inspect element" tool on yet (tracked as EG-16 in
+  [engine-gaps.md](../reference/engine-gaps.md)).
+- The windowed shell's keyboard shortcuts are browser-chrome bindings only
+  (tab, reload, history — see
+  [input-handling.md](input-handling.md)). Page-level combos like Ctrl+F
+  and Ctrl+C/V/X stay with the page: there is no in-page find and no
+  clipboard seam for them to act on, so a shell binding could not do its
+  job. The console shell has no shortcut surface — it owns no windowing
+  session.

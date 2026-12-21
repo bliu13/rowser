@@ -76,6 +76,12 @@ pub struct ConsoleShell {
   /// exactly like console text; cleared by the drain so each notice reaches
   /// stdout exactly once.
   notification_pending: Vec<(browser_protocol::ViewId, u64, String, String)>,
+  /// Context menus opened by content since the last drain, in arrival order
+  /// as `(view, menu id, item count)` (see [`ConsoleShell::take_menu_reports`]).
+  /// A menu asks for a selection or a dismissal, so its arrival must not be
+  /// silent; cleared by the drain so each report reaches stdout exactly once.
+  /// Only ids and the count ride this buffer — never the menu's labels.
+  menu_reports: Vec<(browser_protocol::ViewId, u64, u64)>,
 }
 
 impl ConsoleShell {
@@ -108,6 +114,7 @@ impl ConsoleShell {
       console_pending: Vec::new(),
       dialog_reports: Vec::new(),
       notification_pending: Vec::new(),
+      menu_reports: Vec::new(),
     }
   }
 
@@ -133,6 +140,7 @@ impl ConsoleShell {
       console_pending: Vec::new(),
       dialog_reports: Vec::new(),
       notification_pending: Vec::new(),
+      menu_reports: Vec::new(),
     }
   }
 
@@ -308,6 +316,23 @@ impl ConsoleShell {
             tab.title = title;
           }
         }
+        browser_protocol::Event::StatusTextChanged { id, text } => {
+          // Validation already ensured the view is known and the text is
+          // bounded. The console's status surface is the `tabs` listing;
+          // the text may carry anything the page put there, so it rides
+          // stdout where the user asked for it, never a log line.
+          if let Some(tab) = self.state.tab_mut(id) {
+            tab.status_text = text;
+          }
+        }
+        browser_protocol::Event::FullscreenChanged { id, fullscreen } => {
+          // A console has no window to make fullscreen, but the transition
+          // is still recorded in broker state so every shell keeps the same
+          // view of it.
+          if let Some(tab) = self.state.tab_mut(id) {
+            tab.fullscreen = fullscreen;
+          }
+        }
         browser_protocol::Event::ConsoleMessage { id, level, text } => {
           // Validation already ensured the view is known and the text is
           // bounded. The broker's ring records the message for state
@@ -403,6 +428,30 @@ impl ConsoleShell {
           // nothing held and changes nothing.
           if self.state.resolve_dialog(id, dialog_id).is_none() {
             log::debug!("dropped a dismissal notice for unknown view {id}");
+          }
+        }
+        browser_protocol::Event::ContextMenuOpened { id, menu_id, items } => {
+          // Validation already ensured the view is known and both bounds hold.
+          // The console has no menu surface beyond stdout: the items are the
+          // engine's list for the user, so they render under `pending <id>` —
+          // and never ride a log line (labels are engine-authored text).
+          let item_count = items.len() as u64;
+          if self.state.open_menu(id, menu_id, items) {
+            // Surface the arrival: a menu asks for a selection or a dismissal,
+            // so silence would leave it invisible. Ids and count only — labels
+            // belong to the listing, not to this line.
+            self.menu_reports.push((id, menu_id, item_count));
+          } else {
+            log::debug!("dropped a context-menu open for unknown view {id}");
+          }
+        }
+        browser_protocol::Event::ContextMenuDismissed { id, menu_id } => {
+          // The engine withdrew the menu itself: its drop semantics already
+          // resolved it ("no selection"), so nothing rides back over the seam.
+          // Forget any record the shell raised for it; a late answer for this
+          // id finds nothing held and changes nothing.
+          if self.state.resolve_menu(id, menu_id).is_none() {
+            log::debug!("dropped a menu-dismissal notice for unknown view {id}");
           }
         }
         browser_protocol::Event::NotificationRequested {
@@ -510,6 +559,46 @@ impl ConsoleShell {
   /// reaches stdout exactly once.
   pub fn take_notifications(&mut self) -> Vec<(browser_protocol::ViewId, u64, String, String)> {
     std::mem::take(&mut self.notification_pending)
+  }
+
+  /// Drain the context-menu arrival reports seen since the last call to this
+  /// method, in arrival order as `(view, menu id, item count)`. The console
+  /// binary
+  /// installs no logging backend, so stdout is where a page opening a menu
+  /// must surface — it asks for a selection or a dismissal, and silence would
+  /// leave it invisible. Cleared by the drain, so each report reaches stdout
+  /// exactly once.
+  pub fn take_menu_reports(&mut self) -> Vec<(browser_protocol::ViewId, u64, u64)> {
+    std::mem::take(&mut self.menu_reports)
+  }
+
+  /// The context menu a tab holds open, for the REPL to list and answer.
+  /// Labels are engine-authored text (page titles and URLs among them): they
+  /// render on stdout where the user decides, and never reach a log line.
+  pub fn pending_menu(&self, id: browser_protocol::ViewId) -> Option<browser_core::PendingMenu> {
+    self.state.menu(id).cloned()
+  }
+
+  /// The user answered a tab's held context menu — an action selection or a
+  /// dismissal. Stale ids (nothing held under it) change nothing and return
+  /// `false`. An answer that passes rides to the engine over the same seam:
+  /// a selection as `Command::ContextMenuAction`, a dismissal as
+  /// `Command::ContextMenuDismissed`; only the menu id is ever logged.
+  pub fn resolve_menu(
+    &mut self,
+    id: browser_protocol::ViewId,
+    menu_id: u64,
+    action: Option<browser_protocol::ContextMenuAction>,
+  ) -> bool {
+    if self.state.resolve_menu(id, menu_id).is_none() {
+      return false;
+    }
+    let command = match action {
+      Some(action) => Command::ContextMenuAction { id, menu_id, action },
+      None => Command::ContextMenuDismissed { id, menu_id },
+    };
+    self.send_command(command);
+    true
   }
 
   /// Permissions requested for a tab but not yet decided, in arrival
@@ -773,6 +862,17 @@ pub fn format_dialog_report(id: browser_protocol::ViewId, kind: browser_protocol
 /// binary) so its exact shape is testable.
 pub fn format_notification(id: browser_protocol::ViewId, notification_id: u64, title: &str, body: &str) -> String {
   format!("[tab {id}] notification {notification_id}: {title} — {body}")
+}
+
+/// Format one context-menu arrival report for stdout: `[tab <id>] content
+/// opened context menu {menu_id} ({items} items); ...`. The ids and the count
+/// ride this line and the labels never do — they belong to `pending <id>`
+/// (and `menu <id>`), where the user reads them and decides. Kept here (not
+/// in the binary) so its exact shape is testable.
+pub fn format_menu_report(id: browser_protocol::ViewId, menu_id: u64, items: u64) -> String {
+  format!(
+    "[tab {id}] content opened context menu {menu_id} ({items} items); answer with `menu {id} <action>` or dismiss it (see `pending {id}`)"
+  )
 }
 
 #[cfg(test)]

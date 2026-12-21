@@ -28,6 +28,8 @@ pub const USAGE: &str = "commands:
   cancel <id> <n>          cancel request n without credentials
   dialog <id> <n> ok       answer dialog n (a prompt's entry is trailing text)
   dialog <id> <n> cancel   cancel dialog n without an answer
+  menu <id>                list the tab's open context menu
+  menu <id> <action>       answer the menu with the action (cancel = no selection)
   features                 show the declared feature table
   set <key> <true|false>   toggle a declared feature
   help                     this text
@@ -103,6 +105,13 @@ pub enum ReplCommand {
     accepted: bool,
     text: Option<String>,
   },
+  /// List a tab's open context menu, or answer it: `action` is the menu
+  /// entry to select. A missing second field is the listing; `cancel` is
+  /// the dismissal with no selection — what closing the menu communicates.
+  Menu {
+    id: browser_protocol::ViewId,
+    choice: MenuChoice,
+  },
   Features,
   Set {
     key: String,
@@ -110,6 +119,17 @@ pub enum ReplCommand {
   },
   Help,
   Quit,
+}
+
+/// What `menu <id>` was asked to do with the tab's open context menu.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MenuChoice {
+  /// Show the menu's entries and leave it held.
+  List,
+  /// Select an entry.
+  Select(browser_protocol::ContextMenuAction),
+  /// Dismiss with no selection — what closing the menu communicates.
+  Dismiss,
 }
 
 /// What the REPL loop should do after a command ran.
@@ -225,6 +245,26 @@ pub fn parse(line: &str) -> Result<Option<ReplCommand>, String> {
         accepted,
         text: (!text.is_empty()).then(|| text.to_string()),
       }))
+    }
+    "menu" => {
+      // The bare form lists; with a second field it answers. `cancel` is the
+      // dismissal (no selection); any other word must be an action the menu
+      // carries — the error names every accepted word, like the media and
+      // permission parsers.
+      let mut fields = rest.split_whitespace();
+      let Some(id_field) = fields.next() else {
+        return Err("usage: menu <id> [action]".to_string());
+      };
+      let id = parse_id(id_field)?;
+      let choice = match fields.next() {
+        None => MenuChoice::List,
+        Some("cancel") => MenuChoice::Dismiss,
+        Some(other) => MenuChoice::Select(parse_menu_action(other)?),
+      };
+      if fields.next().is_some() {
+        return Err("usage: menu <id> [action]".to_string());
+      }
+      Ok(Some(ReplCommand::Menu { id, choice }))
     }
     "features" => {
       no_args("features", rest)?;
@@ -409,6 +449,55 @@ fn media_action_name(action: browser_protocol::MediaAction) -> &'static str {
   }
 }
 
+/// A context-menu action by its console name — the word `menu <id> <action>`
+/// accepts. The error names every accepted word, like [`parse_action`];
+/// the pairing is pinned against drift by `menu_actions_round_trip`.
+fn parse_menu_action(name: &str) -> Result<browser_protocol::ContextMenuAction, String> {
+  match name {
+    "back" => Ok(browser_protocol::ContextMenuAction::GoBack),
+    "forward" => Ok(browser_protocol::ContextMenuAction::GoForward),
+    "reload" => Ok(browser_protocol::ContextMenuAction::Reload),
+    "copylink" => Ok(browser_protocol::ContextMenuAction::CopyLink),
+    "openlink" => Ok(browser_protocol::ContextMenuAction::OpenLinkInNewTab),
+    "copyimage" => Ok(browser_protocol::ContextMenuAction::CopyImageLink),
+    "openimage" => Ok(browser_protocol::ContextMenuAction::OpenImageInNewTab),
+    _ => Err(format!(
+      "'{name}' is not a menu action (expected one of: back, forward, reload, copylink, openlink, copyimage, openimage)"
+    )),
+  }
+}
+
+/// The console name of a context-menu action; the mirror of [`parse_menu_action`].
+fn menu_action_name(action: browser_protocol::ContextMenuAction) -> &'static str {
+  match action {
+    browser_protocol::ContextMenuAction::GoBack => "back",
+    browser_protocol::ContextMenuAction::GoForward => "forward",
+    browser_protocol::ContextMenuAction::Reload => "reload",
+    browser_protocol::ContextMenuAction::CopyLink => "copylink",
+    browser_protocol::ContextMenuAction::OpenLinkInNewTab => "openlink",
+    browser_protocol::ContextMenuAction::CopyImageLink => "copyimage",
+    browser_protocol::ContextMenuAction::OpenImageInNewTab => "openimage",
+  }
+}
+
+/// Render a context menu's entries for the `pending` listing and `menu <id>`:
+/// labels as the engine gave them, separators as rules, and a tag on an entry
+/// the engine marked disabled. The answer grammar takes the action word, not
+/// this line's position — no numbering here. Labels are engine-authored text
+/// and render where the user decides, never on a log line.
+fn menu_lines(items: &[browser_protocol::ContextMenuItem]) -> Vec<String> {
+  items
+    .iter()
+    .map(|item| match item {
+      browser_protocol::ContextMenuItem::Separator => "  ---".to_string(),
+      browser_protocol::ContextMenuItem::Item { label, enabled, .. } => {
+        let tag = if *enabled { "" } else { " [disabled]" };
+        format!("  {label}{tag}")
+      }
+    })
+    .collect()
+}
+
 /// Render a tab's reported media session for the `tabs` listing: what is
 /// playing, by whom, from which album, and whether. Empty fields are
 /// omitted, and the state tag appears only once content has stated one;
@@ -569,6 +658,13 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
             line.push_str(&summary);
           }
         }
+        // The same rule for the view's status text: appended only when the
+        // page set one, never in a log line (content-supplied text).
+        if let Some(status) = tab.map(|tab| tab.status_text.as_str()).filter(|s| !s.is_empty()) {
+          line.push_str("  [status: ");
+          line.push_str(status);
+          line.push(']');
+        }
         lines.push(line);
       }
       (Outcome::Stay, lines.join("\n"))
@@ -580,7 +676,8 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
       let permissions = shell.pending_permissions(id);
       let authentications = shell.pending_authentications(id);
       let dialogs = shell.pending_dialogs(id);
-      if permissions.is_empty() && authentications.is_empty() && dialogs.is_empty() {
+      let menu = shell.pending_menu(id);
+      if permissions.is_empty() && authentications.is_empty() && dialogs.is_empty() && menu.is_none() {
         return (Outcome::Stay, format!("tab {id}: no pending requests"));
       }
       let mut lines: Vec<String> = Vec::new();
@@ -624,6 +721,15 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
         }
         lines.push(format!(
           "answer with `dialog {id} <n> ok [text]` or cancel with `dialog {id} <n> cancel`"
+        ));
+      }
+      if let Some(menu) = &menu {
+        // Labels are engine-authored text: they render here, where the user
+        // decides, and never ride a log line.
+        lines.push(format!("tab {id} is showing a context menu:"));
+        lines.extend(menu_lines(&menu.items));
+        lines.push(format!(
+          "answer with `menu {id} <action>` (see `help`) or dismiss with `menu {id} cancel`"
         ));
       }
       (Outcome::Stay, lines.join("\n"))
@@ -745,6 +851,66 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
         }
       } else {
         answer_dialog(shell, id, nth, accepted, None)
+      }
+    }
+    ReplCommand::Menu { id, choice } => {
+      // The tab check comes first so an unknown id is named as such even
+      // when the answer would also have found nothing held (same ordering as
+      // `dialog` and `auth`). Labels render only under `pending`, never in
+      // this reply — the action word names the outcome.
+      if !shell.has_tab(id) {
+        (Outcome::Stay, format!("tab {id}: no such tab"))
+      } else {
+        match choice {
+          MenuChoice::List => match shell.pending_menu(id) {
+            Some(menu) => {
+              let mut lines = menu_lines(&menu.items);
+              lines.push(format!(
+                "answer with `menu {id} <action>` (see `help`) or dismiss with `menu {id} cancel`"
+              ));
+              (Outcome::Stay, lines.join("\n"))
+            }
+            None => (
+              Outcome::Stay,
+              format!("tab {id}: no context menu open (see `pending {id}`)"),
+            ),
+          },
+          MenuChoice::Select(action) => {
+            let name = menu_action_name(action);
+            // Read the held id out first: `resolve_menu` needs `&mut self`,
+            // which the matched borrow would hold.
+            let held_id = shell.pending_menu(id).map(|menu| menu.menu_id);
+            match held_id {
+              Some(menu_id) if shell.resolve_menu(id, menu_id, Some(action)) => {
+                (Outcome::Stay, format!("tab {id}: menu answered with {name}"))
+              }
+              Some(_) => (
+                Outcome::Stay,
+                format!("tab {id}: refused — that selection was not carried"),
+              ),
+              None => (
+                Outcome::Stay,
+                format!("tab {id}: no context menu open (see `pending {id}`)"),
+              ),
+            }
+          }
+          MenuChoice::Dismiss => {
+            let held_id = shell.pending_menu(id).map(|menu| menu.menu_id);
+            match held_id {
+              Some(menu_id) if shell.resolve_menu(id, menu_id, None) => {
+                (Outcome::Stay, format!("tab {id}: dismissed the context menu"))
+              }
+              Some(_) => (
+                Outcome::Stay,
+                format!("tab {id}: refused — that dismissal was not carried"),
+              ),
+              None => (
+                Outcome::Stay,
+                format!("tab {id}: no context menu open (see `pending {id}`)"),
+              ),
+            }
+          }
+        }
       }
     }
     ReplCommand::Features => {
