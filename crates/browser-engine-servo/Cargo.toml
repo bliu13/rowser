@@ -31,6 +31,16 @@ publish = false
 # reason: with it off, JS runs interpreter-only and real pages crawl. It
 # also decides how mozjs_sys obtains SpiderMonkey (see the note above the
 # Servo-facing deps).
+#
+# `geolocation` gives Servo its Linux location backend: with the feature on,
+# Servo's default geolocation delegate (installed automatically — rowser
+# supplies none) talks to geoclue2 over D-Bus, so a granted permission has
+# an actual position source behind it. The pulled deps are pure Rust
+# (futures, zbus): no system libraries at build time, and the runtime
+# degrades gracefully — without geoclue2 the delegate answers "no position
+# available", so the page's geolocation call fails instead of hanging.
+# Without the feature Servo has no backend at all: every request failed the
+# same way, which is why a grantable permission led nowhere.
 servo = [
   "dep:servo",
   "dep:browser-sandbox",
@@ -44,6 +54,7 @@ servo = [
   "servo/harfrust",
   "servo/aws-lc-rs",
   "servo/js_jit",
+  "servo/geolocation",
 ]
 #
 # `media` is opt-in and deliberately separate from `servo`. Servo 0.9's

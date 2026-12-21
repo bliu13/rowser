@@ -18,7 +18,7 @@
 use crate::Shell;
 use crate::theme::{spacing, typography, window};
 use browser_config::{BROWSER_NAME, FeatureConfig, FeatureRow, FeatureStatus};
-use browser_protocol::{InputEvent, Permission, ViewId};
+use browser_protocol::{DialogKind, InputEvent, Permission, ViewId};
 use iced::advanced::layout;
 use iced::advanced::mouse;
 use iced::advanced::overlay;
@@ -101,9 +101,29 @@ pub enum Message {
   ShowSettings(bool),
   /// The user decided a pending permission request for the selected tab.
   DecidePermission { permission: Permission, allow: bool },
+  /// The user edited a prompt dialog's text entry. Keyed by view and dialog
+  /// id so an edit can never land on another tab's or another dialog's
+  /// entry.
+  DialogTextChanged {
+    view: ViewId,
+    dialog_id: u64,
+    value: String,
+  },
+  /// The user decided a held JavaScript dialog for the selected tab:
+  /// `accepted` is the Ok/Cancel choice.
+  DecideDialog { dialog_id: u64, accepted: bool },
+  /// The user dismissed a notification toast. Carries the view and the
+  /// notice's id as rendered, so a close button drawn for an older notice
+  /// cannot clear a newer one that arrived in between (see
+  /// [`Shell::dismiss_notification`]).
+  DismissNotification { view: ViewId, notification_id: u64 },
   /// An input event for the selected tab's page, produced by the viewport
   /// widget (pointer, scroll) or the keyboard subscription.
   Input(InputEvent),
+  /// A windowing-system input-method event (OS IME candidate windows and
+  /// commits) that no widget captured. Mapped to protocol IME events in
+  /// [`App::update`], which tracks the composition state the mapping needs.
+  InputMethod(iced::advanced::input_method::Event),
 }
 
 /// Application state: the broker plus the presentation data the UI needs.
@@ -136,6 +156,18 @@ pub struct App {
   /// when set, the app asks iced to exit and the process reports the signal
   /// through its exit status.
   signalled: Arc<AtomicU8>,
+  /// Prompt-dialog text entries in progress, keyed by `(view, dialog id)`:
+  /// what the user has typed into a `prompt`'s field. An entry exists only
+  /// once the user has typed — the rendered value falls back to the page's
+  /// pre-filled default — and spent entries are pruned after every message
+  /// (see [`App::prune_dialog_inputs`]).
+  dialog_inputs: HashMap<(ViewId, u64), String>,
+  /// Whether an input-method composition is currently open for the selected
+  /// view: windowing-system IME events do not name composition phases, so
+  /// turning them into the engine's lifecycle (start/update/end) needs this
+  /// state (see [`App::apply_ime_event`]). Reset when the selection changes
+  /// — a composition never spans tabs.
+  ime_composing: bool,
 }
 
 impl App {
@@ -153,11 +185,16 @@ impl App {
       tab_icons: HashMap::new(),
       synced_from: None,
       signalled,
+      dialog_inputs: HashMap::new(),
+      ime_composing: false,
     }
   }
 
   fn select(&mut self, id: ViewId) {
     self.selected = Some(id);
+    // A composition never spans tabs: whatever the previous view had open
+    // is not this view's to finish.
+    self.ime_composing = false;
     self.sync_address();
   }
 
@@ -175,6 +212,9 @@ impl App {
     self.shell.close_tab(id);
     if self.selected == Some(id) {
       self.selected = self.shell.tab_urls().first().map(|(next, _)| *next);
+      // The selection moved (or vanished): the composition tracking belongs
+      // to neither view any more.
+      self.ime_composing = false;
       self.sync_address();
     }
   }
@@ -313,15 +353,172 @@ impl App {
           self.shell.decide_permission(id, permission, allow);
         }
       }
+      Message::DialogTextChanged { view, dialog_id, value } => {
+        self.dialog_inputs.insert((view, dialog_id), value);
+      }
+      Message::DecideDialog { dialog_id, accepted } => {
+        if let Some(id) = self.selected {
+          // A prompt submission carries its entry: the typed text when the
+          // user edited the field, the page's pre-filled default otherwise —
+          // the field renders that default, so Ok must submit what it shows.
+          // Only an acceptance carries a value: a cancel answers without one
+          // (the engine ignores it), as an alert carries no value and a
+          // confirm only the choice.
+          let text = match self
+            .shell
+            .pending_dialogs(id)
+            .into_iter()
+            .find(|dialog| dialog.dialog_id == dialog_id)
+          {
+            Some(dialog) if accepted && dialog.kind == DialogKind::Prompt => Some(
+              self
+                .dialog_inputs
+                .get(&(id, dialog_id))
+                .cloned()
+                .unwrap_or(dialog.default_value),
+            ),
+            _ => None,
+          };
+          self.shell.resolve_dialog(id, dialog_id, accepted, text);
+        }
+      }
+      Message::DismissNotification { view, notification_id } => {
+        // The shell refuses a stale id: a newer notice that arrived since
+        // this toast was drawn stays up.
+        self.shell.dismiss_notification(view, notification_id);
+      }
       Message::Input(event) => {
         if let Some(id) = self.selected {
           self.shell.send_input(id, event);
         }
       }
+      Message::InputMethod(ime_event) => {
+        // IME events belong to the page only while the engine reports a
+        // focused editable element for the selected view: iced's own text
+        // fields capture their commits but leave preedit chatter uncaptured,
+        // so without the engine's focus report that chatter would reach a
+        // page with nothing to compose into. The lifecycle mapping is
+        // stateful and lives in [`App::apply_ime_event`].
+        if let Some(id) = self.selected.filter(|id| self.shell.ime_focused(*id)) {
+          self.apply_ime_event(id, ime_event);
+        } else {
+          // No page context: any tracked composition belongs to a view that
+          // no longer owns the input method — forget it.
+          self.ime_composing = false;
+        }
+      }
     }
     self.refresh_viewport();
     self.refresh_tab_icons();
+    self.prune_dialog_inputs();
     Task::none()
+  }
+
+  /// Map one raw windowing-system input-method event onto the engine's
+  /// composition lifecycle and send it to `id`. The mapping is stateful
+  /// ([`App::ime_composing`]): the OS events do not name composition phases,
+  /// so the app derives them — the first non-empty preedit opens a
+  /// composition (Servo's canonical start-then-update), later preedits
+  /// replace it (an empty preedit is a cleared candidate window), a commit
+  /// ends it, and a session that closes mid-composition abandons it.
+  fn apply_ime_event(&mut self, id: ViewId, event: iced::advanced::input_method::Event) {
+    use iced::advanced::input_method::Event as Ime;
+    match event {
+      // The OS session opened: nothing to tell the engine yet — Servo's
+      // composition begins with the first preedit. A session that reopens
+      // without a close in between starts over.
+      Ime::Opened => self.ime_composing = false,
+      Ime::Preedit(text, _) if !text.is_empty() => {
+        if self.ime_composing {
+          self.send_ime(
+            id,
+            browser_protocol::ImeEvent::Composition {
+              state: browser_protocol::ImeCompositionState::Update,
+              text,
+            },
+          );
+        } else {
+          // Servo's canonical sequence: start with the empty initial
+          // preedit, then the first update carrying the full text.
+          self.send_ime(
+            id,
+            browser_protocol::ImeEvent::Composition {
+              state: browser_protocol::ImeCompositionState::Start,
+              text: String::new(),
+            },
+          );
+          self.send_ime(
+            id,
+            browser_protocol::ImeEvent::Composition {
+              state: browser_protocol::ImeCompositionState::Update,
+              text,
+            },
+          );
+          self.ime_composing = true;
+        }
+      }
+      // A cleared preedit (the empty string) inside a composition: the
+      // engine sees an empty update. Outside one there is nothing to clear.
+      Ime::Preedit(text, _) => {
+        if self.ime_composing {
+          self.send_ime(
+            id,
+            browser_protocol::ImeEvent::Composition {
+              state: browser_protocol::ImeCompositionState::Update,
+              text,
+            },
+          );
+        }
+      }
+      // A commit: inside a composition it ends it (the engine's `end`
+      // carries the committed text); outside one it commits directly —
+      // Servo accepts a commit without an active composition.
+      Ime::Commit(text) => {
+        if self.ime_composing {
+          self.send_ime(
+            id,
+            browser_protocol::ImeEvent::Composition {
+              state: browser_protocol::ImeCompositionState::End,
+              text,
+            },
+          );
+          self.ime_composing = false;
+        } else {
+          self.send_ime(id, browser_protocol::ImeEvent::Commit(text));
+        }
+      }
+      // The session ended: an open composition is abandoned — not committed
+      // (the engine's `dismissed` says exactly that); a closed session
+      // outside one has nothing to drop.
+      Ime::Closed => {
+        if self.ime_composing {
+          self.send_ime(id, browser_protocol::ImeEvent::Dismissed);
+          self.ime_composing = false;
+        }
+      }
+    }
+  }
+
+  /// Send an input event to a view that still exists (the selection gate in
+  /// [`App::update`] already checked focus; `send_input` re-checks the view).
+  fn send_ime(&mut self, id: ViewId, event: browser_protocol::ImeEvent) {
+    self.shell.send_input(id, browser_protocol::InputEvent::Ime(event));
+  }
+
+  /// Forget stored prompt entries for dialogs no longer held (answered,
+  /// dismissed, or closed with their tab): the map only carries what the
+  /// current prompts can show. Pruning is also what keeps a spent entry
+  /// from answering a later dialog — a view's dialog ids start fresh when
+  /// its tab is reopened, so an unpruned entry could meet the same id again
+  /// on a different dialog.
+  fn prune_dialog_inputs(&mut self) {
+    self.dialog_inputs.retain(|(view, dialog_id), _| {
+      self
+        .shell
+        .pending_dialogs(*view)
+        .iter()
+        .any(|dialog| dialog.dialog_id == *dialog_id)
+    });
   }
 
   /// Rebuild the viewport image handle when the selected tab's frame has
@@ -385,13 +582,13 @@ impl App {
   /// so a periodic poll is enough; the real engine pushes `FrameReady`
   /// events and this poll carries them into the broker's frame cache.
   fn subscription(&self) -> Subscription<Message> {
-    // Engine polling plus the app-level keyboard listener. The listener
-    // only sees events no widget captured, so focus routing — address bar
-    // versus page — falls out of iced's capture semantics instead of
-    // hand-kept focus state.
+    // Engine polling plus the app-level input listener (keyboard and IME).
+    // The listener only sees events no widget captured, so focus routing —
+    // address bar versus page — falls out of iced's capture semantics
+    // instead of hand-kept focus state.
     Subscription::batch([
       iced::time::every(EVENT_POLL).map(|_| Message::EngineEvents),
-      iced::event::listen_with(keyboard_event_to_message),
+      iced::event::listen_with(runtime_event_to_message),
     ])
   }
 
@@ -471,11 +668,17 @@ impl App {
 
   /// The toolbar: navigation controls, address bar, and the app menu, all
   /// in one row (the modern browser convention). The address bar fills the
-  /// remaining width; the menu sits at the right edge.
+  /// remaining width; the menu sits at the right edge. Back/forward are
+  /// enabled only while the engine reports a step in that direction — a new
+  /// tab starts with no steps.
   fn toolbar(&self) -> Row<'_, Message> {
+    let (can_go_back, can_go_forward) = self
+      .selected
+      .and_then(|id| self.shell.tab(id))
+      .map_or((false, false), |tab| (tab.can_go_back, tab.can_go_forward));
     row![
-      button(text(glyphs::BACK)).on_press(Message::GoBack),
-      button(text(glyphs::FORWARD)).on_press(Message::GoForward),
+      button(text(glyphs::BACK)).on_press_maybe(can_go_back.then_some(Message::GoBack)),
+      button(text(glyphs::FORWARD)).on_press_maybe(can_go_forward.then_some(Message::GoForward)),
       button(text(glyphs::RELOAD)).on_press(Message::Reload),
       text_input(ADDRESS_PLACEHOLDER, &self.address)
         .on_input(Message::AddressChanged)
@@ -492,8 +695,19 @@ impl App {
 
   fn browser_view(&self) -> Element<'_, Message> {
     let mut body = column![].spacing(spacing::SM);
+    // The dialog prompt leads: a held dialog blocks the page's script, so
+    // it is the most urgent thing the user can act on.
+    if let Some(prompt) = self.dialog_prompt() {
+      body = body.push(prompt);
+    }
     if let Some(prompt) = self.permission_prompt() {
       body = body.push(prompt);
+    }
+    // The notification toast rides above the viewport: unlike a dialog it
+    // blocks nothing, but it is the page's message to the user and stays
+    // until dismissed.
+    if let Some(toast) = self.notification_toast() {
+      body = body.push(toast);
     }
     body
       .push(self.viewport())
@@ -545,6 +759,108 @@ impl App {
     )
   }
 
+  /// The JavaScript dialog prompt for the selected tab: one row per held
+  /// dialog with its message and the buttons its kind allows — an alert has
+  /// only Ok (a Cancel could not express an answer), a confirm pairs
+  /// Ok/Cancel, and a prompt adds a text entry pre-filled from the page.
+  /// `None` when nothing is held, so the caller adds nothing to the layout.
+  /// The message is content-supplied text: it renders here, where the user
+  /// decides it, and never rides a log line.
+  fn dialog_prompt(&self) -> Option<Element<'_, Message>> {
+    let id = self.selected?;
+    let pending = self.shell.pending_dialogs(id);
+    if pending.is_empty() {
+      return None;
+    }
+    let mut lines = column![].spacing(spacing::SM);
+    for dialog in pending {
+      let browser_core::PendingDialog {
+        dialog_id,
+        kind,
+        message,
+        default_value,
+      } = dialog;
+      let mut row = row![text(message), container("").width(Length::Fill)];
+      if kind == DialogKind::Prompt {
+        // Pre-filled from the page: the field shows what an unedited Ok
+        // submits (see `Message::DecideDialog`); Enter submits too, the way
+        // a browser's prompt does.
+        let value = self
+          .dialog_inputs
+          .get(&(id, dialog_id))
+          .cloned()
+          .unwrap_or_else(|| default_value.clone());
+        row = row.push(
+          text_input("", &value)
+            .on_input(move |value| Message::DialogTextChanged {
+              view: id,
+              dialog_id,
+              value,
+            })
+            .on_submit(Message::DecideDialog {
+              dialog_id,
+              accepted: true,
+            }),
+        );
+      }
+      // An alert has no Cancel: offering one would only earn a refusal.
+      if kind != DialogKind::Alert {
+        row = row.push(button(text("Cancel")).on_press(Message::DecideDialog {
+          dialog_id,
+          accepted: false,
+        }));
+      }
+      row = row.push(button(text("Ok")).on_press(Message::DecideDialog {
+        dialog_id,
+        accepted: true,
+      }));
+      lines = lines.push(row.spacing(spacing::SM));
+    }
+    Some(
+      container(lines)
+        .padding(iced::Padding::new(spacing::SM).horizontal(spacing::MD))
+        .style(crate::theme::panel)
+        .width(Length::Fill)
+        .into(),
+    )
+  }
+
+  /// The notification toast for the selected tab: the latest undismissed
+  /// notice the engine reported — title, body, and a close button. `None`
+  /// when the tab holds none (or no tab is selected), so the caller adds
+  /// nothing to the layout.
+  ///
+  /// Read straight from the shell's cache on every render: unlike the
+  /// viewport frame there is no texture handle to register, so the
+  /// generation cache that guards pixel handles has nothing to guard here,
+  /// and a direct read is always in sync with the pump. The toast is
+  /// display-only — it stays until dismissed (no expiry timer), and only for
+  /// the selected tab: a notice on a background tab surfaces when the user
+  /// switches to it. Title and body are content-supplied text: they render
+  /// here, where the user reads them, and never ride a log line.
+  fn notification_toast(&self) -> Option<Element<'_, Message>> {
+    let id = self.selected?;
+    let (notification_id, title, body) = self.shell.notification(id)?;
+    Some(
+      container(
+        row![
+          column![text(title), text(body)].spacing(spacing::XS),
+          container("").width(Length::Fill),
+          button(text("Close")).on_press(Message::DismissNotification {
+            view: id,
+            notification_id: *notification_id,
+          }),
+        ]
+        .spacing(spacing::SM)
+        .align_y(Alignment::Center),
+      )
+      .padding(iced::Padding::new(spacing::SM).horizontal(spacing::MD))
+      .style(crate::theme::panel)
+      .width(Length::Fill)
+      .into(),
+    )
+  }
+
   /// The page area: the selected tab's rendered frame when the engine has
   /// produced one, a loading placeholder while it has not, or the empty
   /// state when no tab is selected.
@@ -575,7 +891,10 @@ impl App {
             .height(Length::Fill)
             .into();
           match self.shell.frame(id) {
-            Some(frame) => Viewport::new(image, frame.width, frame.height).into(),
+            Some(frame) => {
+              let ime_enabled = self.shell.ime_focused(id);
+              Viewport::new(image, frame.width, frame.height, ime_enabled).into()
+            }
             // The cached handle exists only if a frame did; the plain image
             // keeps this arm panic-free should the two ever disagree.
             None => image,
@@ -666,7 +985,6 @@ fn feature_state_label(feature: &FeatureRow) -> String {
 fn permission_label(permission: Permission) -> &'static str {
   match permission {
     Permission::Geolocation => "location",
-    Permission::ClipboardRead => "clipboard",
     Permission::Camera => "camera",
     Permission::Microphone => "microphone",
     Permission::Notifications => "notifications",
@@ -701,14 +1019,19 @@ struct Viewport<'a, Message> {
   /// widget's bounds.
   frame_width: u32,
   frame_height: u32,
+  /// Whether the page has a focused editable element (engine-reported): the
+  /// widget keeps the OS input method open for the view while this holds, so
+  /// IME composition reaches the page instead of dying with the keyboard.
+  ime_enabled: bool,
 }
 
 impl<'a, Message> Viewport<'a, Message> {
-  fn new(content: Element<'a, Message>, frame_width: u32, frame_height: u32) -> Self {
+  fn new(content: Element<'a, Message>, frame_width: u32, frame_height: u32, ime_enabled: bool) -> Self {
     Self {
       content,
       frame_width,
       frame_height,
+      ime_enabled,
     }
   }
 }
@@ -841,6 +1164,22 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Viewport<'_, Message> {
         }
       }
       return;
+    }
+
+    // Keep the window's input method in step with the page: while the engine
+    // reports a focused editable element, ask the runtime to keep the OS IME
+    // open for this widget. The request is honored only during
+    // `RedrawRequested` — the same cadence iced's own text fields use — and
+    // the candidate window positions at the widget's bounds; the page draws
+    // its own preedit inside the focused field, so no overlay is carried.
+    if let Event::Window(iced::window::Event::RedrawRequested(_)) = event
+      && self.ime_enabled
+    {
+      shell.request_input_method(&iced::advanced::input_method::InputMethod::<String>::Enabled {
+        cursor: layout.bounds(),
+        purpose: iced::advanced::input_method::Purpose::Normal,
+        preedit: None,
+      });
     }
 
     let Event::Mouse(mouse_event) = event else {
@@ -1086,9 +1425,13 @@ fn release_coordinates(
 /// Only [`Status::Ignored`] events reach us: anything a widget claimed (the
 /// address bar's text field, a button) is left to that widget — that is the
 /// whole focus-routing story, typing goes to the focused control and to the
-/// page only when nothing else took the key. Non-key events map to `None`;
-/// pointer input is handled by the [`Viewport`] widget instead.
-fn keyboard_event_to_message(event: Event, status: Status, _window: iced::window::Id) -> Option<Message> {
+/// page only when nothing else took the key. Input-method events travel the
+/// same road: iced's text fields capture their commits but leave preedit
+/// chatter uncaptured, so whether it belongs to the page is decided in
+/// [`App::update`] (see [`Message::InputMethod`]). Other non-keyboard events
+/// map to `None`; pointer input is handled by the [`Viewport`] widget
+/// instead.
+fn runtime_event_to_message(event: Event, status: Status, _window: iced::window::Id) -> Option<Message> {
   if status != Status::Ignored {
     return None;
   }
@@ -1127,6 +1470,7 @@ fn keyboard_event_to_message(event: Event, status: Status, _window: iced::window
         repeat: false,
       }))
     }
+    Event::InputMethod(ime_event) => Some(Message::InputMethod(ime_event)),
     _ => None,
   }
 }

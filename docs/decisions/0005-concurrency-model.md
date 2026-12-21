@@ -52,12 +52,14 @@ layer between shell, broker, and engine:
 - **Backpressure is implemented at the engine adapter.** Content-originated
   events pass through a bounded queue (`EVENT_QUEUE_CAPACITY`) before
   reaching the broker, so a flooded or compromised content process cannot
-  grow broker memory without bound. Drop policy: stale `ImeUpdate` commits
-  are dropped first (a newer commit supersedes an older one); terminal
-  signals — a finished or failed load, a crash — are evicted last, and
-  other buffered events give way oldest-first (the oldest goes when every
-  buffered event is terminal). A `FrameReady` that cannot be queued is
-  logged loudly rather than dropped silently. `browser-sandbox`
+  grow broker memory without bound. Drop policy: terminal signals — a
+  finished or failed load, a crash — and prompts still awaiting a user
+  decision are evicted last; other buffered events give way oldest-first
+  (the oldest goes when every buffered event is terminal). The IME seam
+  reports focus only (`ImeContext`, payload-free) content-to-broker, so it
+  rides the ordinary tier; composition text travels broker-to-content on
+  the command channel, outside this queue. A `FrameReady` that cannot be
+  queued is logged loudly rather than dropped silently. `browser-sandbox`
   validation caps payload sizes independently.
 
 ## Consequences

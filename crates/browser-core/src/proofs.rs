@@ -56,7 +56,6 @@ impl From<Permission> for PermissionSpec {
   fn from(permission: Permission) -> Self {
     match permission {
       Permission::Geolocation => PermissionSpec::Geolocation,
-      Permission::ClipboardRead => PermissionSpec::ClipboardRead,
       Permission::Camera => PermissionSpec::Camera,
       Permission::Microphone => PermissionSpec::Microphone,
       Permission::Notifications => PermissionSpec::Notifications,
@@ -68,7 +67,6 @@ impl From<PermissionSpec> for Permission {
   fn from(permission: PermissionSpec) -> Self {
     match permission {
       PermissionSpec::Geolocation => Permission::Geolocation,
-      PermissionSpec::ClipboardRead => Permission::ClipboardRead,
       PermissionSpec::Camera => Permission::Camera,
       PermissionSpec::Microphone => Permission::Microphone,
       PermissionSpec::Notifications => Permission::Notifications,
@@ -101,7 +99,6 @@ verus! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionSpec {
   Geolocation,
-  ClipboardRead,
   Camera,
   Microphone,
   Notifications,

@@ -393,6 +393,10 @@ fn servo_url_main(
 /// never finishes must still end the run, and a fast page should not wait.
 /// A termination signal (`signalled_flag`, see the `signals` module) ends it
 /// the same way — teardown and report included, status 128 + signum.
+/// With `webdriver_port`, the session instead stays alive for the driver
+/// once the load settles (ledger EG-09): the run ends when the driver shuts
+/// the server down or a termination signal lands, and reporting, teardown,
+/// and the exit status follow.
 /// Returns `ExitCode::SUCCESS` when the load completed and any requested
 /// screenshot was written, `FAILURE` otherwise.
 #[cfg(feature = "servo")]
@@ -567,6 +571,36 @@ fn servo_url_main(
     }
   }
 
+  // Keep-alive for the driver (ledger EG-09): with a WebDriver server
+  // running, this session *is* the browser a driver attaches to — Servo's
+  // handshake waits for an already-open browsing context and never creates
+  // one. It ends when the engine loop does (the driver's shutdown command,
+  // or a dead worker) or a termination signal arrives; events meanwhile
+  // narrate the driver's activity, not this flag's load, so they are
+  // consumed and dropped.
+  let mut kept_alive_signalled = 0u8;
+  if let Some(port) = webdriver_port {
+    println!(
+      "{BROWSER_NAME}: keeping the session alive for the driver on port {port}; \
+        a termination signal or the driver's shutdown ends it"
+    );
+    loop {
+      let sig = signals::take(signalled_flag);
+      if sig != 0 {
+        log::warn!("termination signal received during the driver keep-alive; winding down");
+        kept_alive_signalled = sig;
+        break;
+      }
+      // A quiet page produces no events: the bounded wait keeps returning
+      // to the signal check above.
+      match from_engine.recv_timeout(Duration::from_millis(200)) {
+        Ok(_) => {}
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+      }
+    }
+  }
+
   // Deterministic teardown via `join_worker_bounded` (contract in its
   // docs): the report below must reach the user whatever the engine did.
   drop(to_engine);
@@ -615,9 +649,13 @@ fn servo_url_main(
 
   log::info!("session ended");
 
-  // A signal that landed after the loop broke (during teardown or reporting)
-  // still decides the status: the session was asked to stop, and stopping is
-  // what happened (128 + signum, the shell convention).
+  // A signal that landed after the loop broke (keep-alive, teardown, or
+  // reporting) still decides the status (128 + signum): the session was
+  // asked to stop, and stopping is what happened. The load outcome stands —
+  // an interrupted keep-alive is not a failed load.
+  if signalled == 0 {
+    signalled = kept_alive_signalled;
+  }
   if signalled == 0 {
     signalled = signals::take(signalled_flag);
   }
@@ -635,14 +673,18 @@ fn servo_url_main(
 /// Text-mode entry: report the security posture and the open tabs, then exit.
 ///
 /// `webdriver_port` is passed through to the engine like every other mode:
-/// the report session is short-lived, but the flag must not be silently
-/// dropped wherever it happens to land.
+/// the flag must not be silently dropped wherever it happens to land. With a
+/// port the session is no longer short-lived — it stays alive for the driver
+/// after reporting (ledger EG-09) until the driver shuts the server down or a
+/// termination signal lands.
 ///
 /// `signalled_flag` is the entry binary's termination-signal flag (see the
 /// `signals` module): a signal recorded during the session decides the exit
 /// status instead of a clean success. The shell's Drop teardown runs either
 /// way.
 fn headless_main(webdriver_port: Option<u16>, signalled_flag: &AtomicU8) -> ExitCode {
+  use std::time::Duration;
+
   let config = FeatureConfig::with_defaults();
   let mut shell = Shell::with_config(config.clone(), webdriver_port);
 
@@ -709,12 +751,42 @@ fn headless_main(webdriver_port: Option<u16>, signalled_flag: &AtomicU8) -> Exit
   shell.pump_events();
 
   print!("{}", startup_report(&shell, tab));
+
+  // Keep-alive for the driver (ledger EG-09): same rule and rationale as
+  // `servo_url_main` — stay pumped until the engine loop ends (the driver's
+  // shutdown command; the pump latches the disconnect) or a signal arrives.
+  let mut signalled = 0u8;
+  if let Some(port) = webdriver_port {
+    println!(
+      "{BROWSER_NAME}: keeping the session alive for the driver on port {port}; \
+        a termination signal or the driver's shutdown ends it"
+    );
+    loop {
+      let sig = signals::take(signalled_flag);
+      if sig != 0 {
+        log::warn!("termination signal received during the driver keep-alive; winding down");
+        signalled = sig;
+        break;
+      }
+      shell.pump_events();
+      if !shell.engine_running() {
+        break;
+      }
+      // A quiet page produces no events; the sleep bounds the poll so the
+      // signal check above gets its turn.
+      std::thread::sleep(Duration::from_millis(200));
+    }
+  }
+
   log::info!("session ended");
 
-  // A termination signal during the (short) session is still recorded by the
-  // watcher: report it in the status instead of a clean success. The shell's
-  // Drop teardown above runs whichever way the function returns.
-  let signalled = signals::take(signalled_flag);
+  // A termination signal during the session — or during the keep-alive — is
+  // reported in the status instead of a clean success; one that lands late
+  // (teardown included) reaches the check here too. The shell's Drop
+  // teardown runs whichever way the function returns.
+  if signalled == 0 {
+    signalled = signals::take(signalled_flag);
+  }
   if signalled != 0 {
     return ExitCode::from(signals::exit_code(signalled));
   }

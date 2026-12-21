@@ -335,6 +335,18 @@ impl GuardedChild {
     }
   }
 
+  /// Take the child's stdout pipe — for a caller that wants to talk to the
+  /// running session and read what it prints while it lives. `None` when
+  /// stdio was not piped.
+  pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+    self.child.stdout.take()
+  }
+
+  /// Take the child's stderr pipe (same rules as [`Self::take_stdout`]).
+  pub fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+    self.child.stderr.take()
+  }
+
   /// Ask the group to wind down (SIGTERM where signals exist; a kill of the
   /// direct child elsewhere). [`Self::force_kill_group`] finishes the job.
   pub fn request_shutdown(&mut self) {

@@ -26,12 +26,14 @@ pub const USAGE: &str = "commands:
   deny <id> <permission>   refuse a pending permission
   auth <id> <n> <u> <p>    supply credentials for request n (password may have spaces)
   cancel <id> <n>          cancel request n without credentials
+  dialog <id> <n> ok       answer dialog n (a prompt's entry is trailing text)
+  dialog <id> <n> cancel   cancel dialog n without an answer
   features                 show the declared feature table
   set <key> <true|false>   toggle a declared feature
   help                     this text
   quit | exit              leave the console shell
 
-permissions: location, clipboard, camera, microphone, notifications
+permissions: location, camera, microphone, notifications
 lines starting with `#` are comments; blank lines do nothing";
 
 /// One parsed REPL line. Parsing is pure and total: anything the grammar
@@ -91,6 +93,15 @@ pub enum ReplCommand {
   CancelAuthentication {
     id: browser_protocol::ViewId,
     nth: usize,
+  },
+  /// Decide the nth pending dialog of a tab (1-based, as `pending` numbers
+  /// them): `accepted` is the Ok/Cancel choice and `text` the prompt entry
+  /// (`None` when no text was typed).
+  Dialog {
+    id: browser_protocol::ViewId,
+    nth: usize,
+    accepted: bool,
+    text: Option<String>,
   },
   Features,
   Set {
@@ -178,7 +189,7 @@ pub fn parse(line: &str) -> Result<Option<ReplCommand>, String> {
       }))
     }
     "auth" => {
-      let (id_field, nth_field, username, password) = auth_fields(rest, "auth <id> <n> <u> <p>")?;
+      let (id_field, nth_field, username, password) = fields_and_remainder(rest, "auth <id> <n> <u> <p>")?;
       Ok(Some(ReplCommand::Auth {
         id: parse_id(id_field)?,
         nth: parse_nth(nth_field)?,
@@ -191,6 +202,28 @@ pub fn parse(line: &str) -> Result<Option<ReplCommand>, String> {
       Ok(Some(ReplCommand::CancelAuthentication {
         id: parse_id(id_field)?,
         nth: parse_nth(nth_field)?,
+      }))
+    }
+    "dialog" => {
+      let (id_field, nth_field, decision, text) = fields_and_remainder(rest, "dialog <id> <n> ok|cancel [text]")?;
+      let accepted = match decision {
+        "ok" => true,
+        "cancel" => false,
+        other => return Err(format!("'{other}' is not a dialog decision (expected ok or cancel)")),
+      };
+      // A cancel answers nothing: text riding along would be ignored by the
+      // seam, so the grammar refuses it rather than accept a lie. An empty
+      // prompt submission is likewise unrepresentable in this grammar
+      // (tokens are whitespace-separated); the seam's fail-closed rule turns
+      // that absence into a refusal, never a fabricated answer.
+      if !accepted && !text.is_empty() {
+        return Err("dialog cancel takes no text".to_string());
+      }
+      Ok(Some(ReplCommand::Dialog {
+        id: parse_id(id_field)?,
+        nth: parse_nth(nth_field)?,
+        accepted,
+        text: (!text.is_empty()).then(|| text.to_string()),
       }))
     }
     "features" => {
@@ -240,17 +273,18 @@ fn two_fields<'a>(rest: &'a str, usage: &str) -> Result<(&'a str, &'a str), Stri
   Ok((first, second))
 }
 
-/// The three leading whitespace-separated fields of an `auth` line, with the
-/// remainder (the password) after them.
+/// The three leading whitespace-separated fields of a line, with the
+/// remainder after them.
 ///
-/// Scanning by position — not `split_whitespace` — keeps a password with
-/// spaces representable: the first three tokens are the id, request number,
-/// and username; everything after the third token's whitespace run is the
-/// password, trimmed, which may be empty. An empty *username* is
-/// unrepresentable in this grammar (tokens are separated by whitespace), so
-/// the credential seam's lenient empty-username rule simply cannot be
+/// Scanning by position — not `split_whitespace` — keeps a trailing field
+/// with spaces representable: the first three tokens are the id, the
+/// request/dialog number, and the answer's leading word; everything after
+/// the third token's whitespace run is the remainder, trimmed, which may be
+/// empty (an `auth` password, a `dialog` prompt entry). A middle field is
+/// unrepresentable as empty in this grammar (tokens are separated by
+/// whitespace), so the lenient rules of the seams they feed simply cannot be
 /// reached from the prompt.
-fn auth_fields<'a>(rest: &'a str, usage: &str) -> Result<(&'a str, &'a str, &'a str, &'a str), String> {
+fn fields_and_remainder<'a>(rest: &'a str, usage: &str) -> Result<(&'a str, &'a str, &'a str, &'a str), String> {
   let mut pos = 0;
   let mut fields = [""; 3];
   for field in fields.iter_mut() {
@@ -312,12 +346,11 @@ fn parse_id(field: &str) -> Result<browser_protocol::ViewId, String> {
 fn parse_permission(name: &str) -> Result<browser_protocol::Permission, String> {
   match name {
     "location" => Ok(browser_protocol::Permission::Geolocation),
-    "clipboard" => Ok(browser_protocol::Permission::ClipboardRead),
     "camera" => Ok(browser_protocol::Permission::Camera),
     "microphone" => Ok(browser_protocol::Permission::Microphone),
     "notifications" => Ok(browser_protocol::Permission::Notifications),
     _ => Err(format!(
-      "'{name}' is not a permission (expected one of: location, clipboard, camera, microphone, notifications)"
+      "'{name}' is not a permission (expected one of: location, camera, microphone, notifications)"
     )),
   }
 }
@@ -326,10 +359,19 @@ fn parse_permission(name: &str) -> Result<browser_protocol::Permission, String> 
 fn permission_name(permission: browser_protocol::Permission) -> &'static str {
   match permission {
     browser_protocol::Permission::Geolocation => "location",
-    browser_protocol::Permission::ClipboardRead => "clipboard",
     browser_protocol::Permission::Camera => "camera",
     browser_protocol::Permission::Microphone => "microphone",
     browser_protocol::Permission::Notifications => "notifications",
+  }
+}
+
+/// The kind name of a JavaScript dialog — the word the `pending` listing
+/// and the `dialog` grammar's answers use, mirroring [`permission_name`].
+fn dialog_kind_name(kind: browser_protocol::DialogKind) -> &'static str {
+  match kind {
+    browser_protocol::DialogKind::Alert => "alert",
+    browser_protocol::DialogKind::Confirm => "confirm",
+    browser_protocol::DialogKind::Prompt => "prompt",
   }
 }
 
@@ -537,7 +579,8 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
       }
       let permissions = shell.pending_permissions(id);
       let authentications = shell.pending_authentications(id);
-      if permissions.is_empty() && authentications.is_empty() {
+      let dialogs = shell.pending_dialogs(id);
+      if permissions.is_empty() && authentications.is_empty() && dialogs.is_empty() {
         return (Outcome::Stay, format!("tab {id}: no pending requests"));
       }
       let mut lines: Vec<String> = Vec::new();
@@ -559,6 +602,28 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
         }
         lines.push(format!(
           "answer with `auth {id} <n> <user> <pass>` or cancel with `cancel {id} <n>`"
+        ));
+      }
+      if !dialogs.is_empty() {
+        // Numbered from 1, matching the `dialog` grammar. The message is
+        // content-supplied text: it renders here, where the user must see
+        // what the page is asking, and never into a log line. A prompt's
+        // pre-filled entry shows too, so the user can tell what `ok`
+        // without text would submit.
+        lines.push(format!("tab {id} is showing:"));
+        for (number, dialog) in dialogs.iter().enumerate() {
+          let mut line = format!("  {}. {}", number + 1, dialog_kind_name(dialog.kind));
+          if !dialog.message.is_empty() {
+            line.push_str(": ");
+            line.push_str(&dialog.message);
+          }
+          if dialog.kind == browser_protocol::DialogKind::Prompt && !dialog.default_value.is_empty() {
+            line.push_str(&format!(" [default: {}]", dialog.default_value));
+          }
+          lines.push(line);
+        }
+        lines.push(format!(
+          "answer with `dialog {id} <n> ok [text]` or cancel with `dialog {id} <n> cancel`"
         ));
       }
       (Outcome::Stay, lines.join("\n"))
@@ -654,6 +719,34 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
         ),
       }
     }
+    ReplCommand::Dialog {
+      id,
+      nth,
+      accepted,
+      text,
+    } => {
+      // The tab check comes first so an unknown id is named as such even
+      // when the decision would also have been refused (same ordering as
+      // `zoom` and `auth`). The seam's rules apply: refuse, never fabricate
+      // an answer — and never echo the dialog's message text.
+      if !shell.has_tab(id) {
+        (Outcome::Stay, format!("tab {id}: no such tab"))
+      } else if let Some(text) = &text {
+        if !browser_protocol::is_valid_prompt_text(text) {
+          (
+            Outcome::Stay,
+            format!(
+              "tab {id}: refused — a prompt answer is at most {} bytes",
+              browser_protocol::MAX_PROMPT_TEXT_LEN
+            ),
+          )
+        } else {
+          answer_dialog(shell, id, nth, accepted, Some(text.clone()))
+        }
+      } else {
+        answer_dialog(shell, id, nth, accepted, None)
+      }
+    }
     ReplCommand::Features => {
       // Same rendering as the entry binary's startup report: a checked box
       // only for enforced-and-enabled features, `(planned)` kept visible —
@@ -692,6 +785,48 @@ pub fn execute(shell: &mut ConsoleShell, command: ReplCommand) -> (Outcome, Stri
     }
     ReplCommand::Help => (Outcome::Stay, USAGE.to_string()),
     ReplCommand::Quit => (Outcome::Quit, String::new()),
+  }
+}
+
+/// Apply a dialog decision to the nth pending dialog of a tab (1-based, as
+/// `pending` numbers them). Every outcome is named, including the refusals
+/// a user can act on: a prompt accept needs its entry, and a kind that
+/// cannot express the decision says so instead of failing silently. The
+/// dialog's message text is never echoed here.
+fn answer_dialog(
+  shell: &mut ConsoleShell,
+  id: browser_protocol::ViewId,
+  nth: usize,
+  accepted: bool,
+  text: Option<String>,
+) -> (Outcome, String) {
+  match shell.pending_dialogs(id).get(nth - 1) {
+    // A prompt accept without an entry is the one refusal worth spelling
+    // out: the fix is typing the text, and the hint carries the exact
+    // command shape.
+    Some(pending) if pending.kind == browser_protocol::DialogKind::Prompt && accepted && text.is_none() => (
+      Outcome::Stay,
+      format!("tab {id}: dialog {nth} is a prompt — accepting needs the entry: `dialog {id} {nth} ok <text>`"),
+    ),
+    Some(pending) => {
+      if shell.resolve_dialog(id, pending.dialog_id, accepted, text) {
+        (Outcome::Stay, format!("tab {id}: answered dialog {nth}"))
+      } else {
+        // Unreachable in practice — the decision was just judged against
+        // the same held record — but a refusal must never read as success.
+        (
+          Outcome::Stay,
+          format!(
+            "tab {id}: refused — {} cannot take that decision",
+            dialog_kind_name(pending.kind)
+          ),
+        )
+      }
+    }
+    None => (
+      Outcome::Stay,
+      format!("tab {id}: no dialog number {nth} (see `pending {id}`)"),
+    ),
   }
 }
 

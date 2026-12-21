@@ -1,8 +1,6 @@
 # 1. Process model: single process now, split broker at the same boundary
 
-**Status:** accepted (topology and enforcement both wired; enforcement is
-gated on per-platform availability, chain health, and the
-`sandbox.os_policy` toggle)
+**Status:** accepted
 
 ## Context
 

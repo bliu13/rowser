@@ -60,6 +60,13 @@ pub struct Shell {
   /// clear so consumers cache against it exactly as they do frames — a
   /// clear bumps too, and rebuilds to "no icon".
   favicon_versions: HashMap<browser_protocol::ViewId, u64>,
+  /// Latest notification per tab, newest wins: `(notification id, title,
+  /// body)` as the engine reported it. A notification is display-only UI —
+  /// nothing blocks on it and the broker holds no record of it — so it
+  /// lives in this read cache like frames and favicons, not in broker
+  /// state. The id lets a dismissal refuse to clear a newer notice (see
+  /// [`Shell::dismiss_notification`]).
+  notifications: HashMap<browser_protocol::ViewId, (u64, String, String)>,
   /// Whether the engine event channel has been seen disconnected. The pump
   /// runs on a timer; without this latch a dead engine would be reported on
   /// every tick instead of once.
@@ -100,6 +107,7 @@ impl Shell {
       frame_versions: HashMap::new(),
       favicons: HashMap::new(),
       favicon_versions: HashMap::new(),
+      notifications: HashMap::new(),
       engine_disconnected: false,
     }
   }
@@ -125,6 +133,7 @@ impl Shell {
       frame_versions: HashMap::new(),
       favicons: HashMap::new(),
       favicon_versions: HashMap::new(),
+      notifications: HashMap::new(),
       engine_disconnected: false,
     }
   }
@@ -159,6 +168,13 @@ impl Shell {
   /// rebuild what is already on screen.
   pub fn frame_version(&self, id: browser_protocol::ViewId) -> u64 {
     self.frame_versions.get(&id).copied().unwrap_or(0)
+  }
+
+  /// Whether the engine reports a focused editable element in a tab. The
+  /// UI consults this before offering the OS input method for a view, so
+  /// preedit chatter cannot reach a page with nothing to compose into.
+  pub fn ime_focused(&self, id: browser_protocol::ViewId) -> bool {
+    self.state.ime_focused(id)
   }
 
   /// The latest favicon of a tab, if the engine has published one. `None`
@@ -416,13 +432,14 @@ impl Shell {
   pub fn close_tab(&mut self, id: browser_protocol::ViewId) {
     self.state.close_tab(id);
     // Drop the tab's frame, capture descriptor, frame generation, favicon,
-    // and favicon generation: the view is gone and none of them may leak
-    // or outlive it.
+    // favicon generation, and notification cache: the view is gone and none
+    // of them may leak or outlive it.
     self.frames.remove(&id);
     self.captured.remove(&id);
     self.frame_versions.remove(&id);
     self.favicons.remove(&id);
     self.favicon_versions.remove(&id);
+    self.notifications.remove(&id);
     self.send_command(Command::CloseView { id });
   }
 
@@ -490,6 +507,25 @@ impl Shell {
             tab.title = title;
           }
         }
+        browser_protocol::Event::ConsoleMessage { id, level, text } => {
+          // Validation already ensured the view is known and the text is
+          // bounded; the broker's ring records it for state readers. The
+          // windowed UI has no console surface yet, so there is nothing to
+          // present — and nothing more to log: page output can carry
+          // secrets, and the adapter already logged one level+size line
+          // per message.
+          self.state.apply_console_message(id, level, text);
+        }
+        browser_protocol::Event::HistoryState {
+          id,
+          can_go_back,
+          can_go_forward,
+        } => {
+          if let Some(tab) = self.state.tab_mut(id) {
+            tab.can_go_back = can_go_back;
+            tab.can_go_forward = can_go_forward;
+          }
+        }
         browser_protocol::Event::MediaMetadata {
           id,
           title,
@@ -534,6 +570,47 @@ impl Shell {
           if !self.state.request_authentication(id, url, for_proxy) {
             log::debug!("dropped an authentication request for unknown view {id}");
           }
+        }
+        browser_protocol::Event::DialogRequested {
+          id,
+          dialog_id,
+          kind,
+          message,
+          default_value,
+        } => {
+          // Validation already ensured the view is known. Content can only
+          // *request* a dialog; the windowed UI raises it from the held
+          // record and answers over `Command::DialogDecision`. The page's
+          // script stays blocked until then, so forgetting a request here
+          // would strand it — unknown-view drops are a validation concern,
+          // not a silent path. Message and default value are content-supplied
+          // text and never logged.
+          if !self.state.request_dialog(id, dialog_id, kind, message, default_value) {
+            log::debug!("dropped a dialog request for unknown view {id}");
+          }
+        }
+        browser_protocol::Event::DialogDismissed { id, dialog_id } => {
+          // The engine withdrew the dialog itself: its drop semantics
+          // already resolved it (alert → acknowledged, confirm/prompt →
+          // cancelled), so nothing rides back over the seam. Forget any UI
+          // record the shell raised for it; a late decision for this id
+          // finds nothing held and changes nothing.
+          if self.state.resolve_dialog(id, dialog_id).is_none() {
+            log::debug!("dropped a dismissal notice for unknown view {id}");
+          }
+        }
+        browser_protocol::Event::NotificationRequested {
+          id,
+          notification_id,
+          title,
+          body,
+        } => {
+          // Validation already ensured the view is known and both strings
+          // are bounded. Newest wins per view: a page minting notifications
+          // in a loop replaces what the toast shows rather than stacking
+          // unbounded UI. The title and body are content-supplied text: they
+          // render where the user reads them and never ride a log line.
+          self.notifications.insert(id, (notification_id, title, body));
         }
         browser_protocol::Event::FrameReady { id, handle } => {
           // Validation already ensured the view is known and the handle is
@@ -637,9 +714,13 @@ impl Shell {
           log::warn!("view {id} crashed");
           self.state.mark_crashed(id);
         }
-        // Only `ImeUpdate` is left: the windowed UI has no IME composition
-        // surface yet, so it is validated and dropped.
-        _ => {}
+        browser_protocol::Event::ImeContext { id, focused } => {
+          // Validation already ensured the view is known. The broker records
+          // the editable-focus transition; the windowed UI reads it to
+          // decide whether to offer the OS input method for the selected
+          // view (see the Viewport's `input_method` override).
+          self.state.set_ime_focused(id, focused);
+        }
       }
     }
     // A dead engine must not freeze the UI silently; the latch keeps the
@@ -648,6 +729,14 @@ impl Shell {
       self.engine_disconnected = true;
       log::warn!("the engine event channel disconnected; the browser will stop updating");
     }
+  }
+
+  /// Whether the engine event channel is still considered alive: `false`
+  /// once a pump has seen it disconnect (the latch inside [`Shell::pump_events`]).
+  /// The loop ending drops the sender, so this is how a keep-alive caller
+  /// (ledger EG-09) learns the driver shut down — or the worker died.
+  pub fn engine_running(&self) -> bool {
+    !self.engine_disconnected
   }
 
   /// Permissions requested for a tab but not yet decided, in arrival
@@ -683,6 +772,82 @@ impl Shell {
     };
     self.send_command(command);
     true
+  }
+
+  /// JavaScript dialogs held for a tab but not yet decided, in arrival
+  /// order. The UI renders the prompt from this.
+  pub fn pending_dialogs(&self, id: browser_protocol::ViewId) -> Vec<browser_core::PendingDialog> {
+    self.state.pending_dialogs(id).cloned().collect()
+  }
+
+  /// The user decided a held dialog for a tab: `accepted` is their
+  /// Ok/Cancel choice and `text` the prompt entry. Refused (returning
+  /// `false`, changing nothing) when the text exceeds the seam's bound —
+  /// refused rather than clamped — when the kind cannot express the
+  /// decision (cancelling an alert, accepting a prompt without text), or
+  /// when nothing is held under the id. A refusal leaves the dialog held so
+  /// the caller can correct itself; popping state first would leave shell
+  /// and engine disagreeing about what is still pending. A decision that
+  /// passes rides to the engine over the same seam as
+  /// `Command::DialogDecision`; only the dialog id is ever logged.
+  pub fn resolve_dialog(
+    &mut self,
+    id: browser_protocol::ViewId,
+    dialog_id: u64,
+    accepted: bool,
+    text: Option<String>,
+  ) -> bool {
+    if let Some(text) = &text
+      && !browser_protocol::is_valid_prompt_text(text)
+    {
+      log::debug!("refused an oversized dialog answer");
+      return false;
+    }
+    // Peek the kind before resolving: validity is judged against what is
+    // held, never against what the caller meant to answer.
+    let Some(kind) = self
+      .state
+      .pending_dialogs(id)
+      .find(|pending| pending.dialog_id == dialog_id)
+      .map(|pending| pending.kind)
+    else {
+      return false;
+    };
+    if !browser_protocol::is_valid_dialog_decision(kind, accepted, text.as_deref()) {
+      log::debug!("refused a decision its dialog kind cannot express");
+      return false;
+    }
+    // The record was just found and the decision is valid, so resolution
+    // cannot miss; the resolved record has no further use here.
+    let _ = self.state.resolve_dialog(id, dialog_id);
+    self.send_command(Command::DialogDecision {
+      id,
+      dialog_id,
+      accepted,
+      text,
+    });
+    true
+  }
+
+  /// The latest undismissed notification for a tab, if one is held: `(id,
+  /// title, body)`. Display-only UI kept in the shell's read cache (see the
+  /// `notifications` field); the UI reads it to render its toast.
+  pub fn notification(&self, id: browser_protocol::ViewId) -> Option<&(u64, String, String)> {
+    self.notifications.get(&id)
+  }
+
+  /// Dismiss the latest notification for a tab — but only if it is still the
+  /// one the UI rendered: `notification_id` must match the stored notice, so
+  /// a close button drawn for an older notice cannot clear a newer one that
+  /// arrived in between. Returns whether anything was cleared.
+  pub fn dismiss_notification(&mut self, id: browser_protocol::ViewId, notification_id: u64) -> bool {
+    match self.notifications.get(&id) {
+      Some((stored_id, ..)) if *stored_id == notification_id => {
+        self.notifications.remove(&id);
+        true
+      }
+      _ => false,
+    }
   }
 }
 

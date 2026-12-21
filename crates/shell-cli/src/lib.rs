@@ -57,6 +57,25 @@ pub struct ConsoleShell {
   /// in arrival order (see [`ConsoleShell::take_crashed_tabs`]). Cleared by
   /// the drain, so each report reaches stdout exactly once.
   crashed_tabs: Vec<browser_protocol::ViewId>,
+  /// Console messages reported by content since the last drain, in arrival
+  /// order (see [`ConsoleShell::take_console_messages`]). The broker's
+  /// per-tab ring records them too; this buffer is the binary's stdout
+  /// surface, cleared by the drain so each message reaches stdout exactly
+  /// once.
+  console_pending: Vec<(browser_protocol::ViewId, browser_core::ConsoleEntry)>,
+  /// Dialogs reported by content since the last drain, in arrival order as
+  /// `(view, kind)` (see [`ConsoleShell::take_dialog_reports`]). A dialog
+  /// blocks the page's script until it is answered, so its arrival must not
+  /// be silent; cleared by the drain so each report reaches stdout exactly
+  /// once. Only the kind rides this buffer — never the dialog's text.
+  dialog_reports: Vec<(browser_protocol::ViewId, browser_protocol::DialogKind)>,
+  /// Notifications reported by content since the last drain, in arrival
+  /// order as `(view, notification id, title, body)` (see
+  /// [`ConsoleShell::take_notifications`]). A notification is the page's
+  /// message to the user, so its title and body ride this buffer to stdout
+  /// exactly like console text; cleared by the drain so each notice reaches
+  /// stdout exactly once.
+  notification_pending: Vec<(browser_protocol::ViewId, u64, String, String)>,
 }
 
 impl ConsoleShell {
@@ -86,6 +105,9 @@ impl ConsoleShell {
       engine_disconnected: false,
       commands_dropped: false,
       crashed_tabs: Vec::new(),
+      console_pending: Vec::new(),
+      dialog_reports: Vec::new(),
+      notification_pending: Vec::new(),
     }
   }
 
@@ -108,6 +130,9 @@ impl ConsoleShell {
       engine_disconnected: false,
       commands_dropped: false,
       crashed_tabs: Vec::new(),
+      console_pending: Vec::new(),
+      dialog_reports: Vec::new(),
+      notification_pending: Vec::new(),
     }
   }
 
@@ -283,6 +308,20 @@ impl ConsoleShell {
             tab.title = title;
           }
         }
+        browser_protocol::Event::ConsoleMessage { id, level, text } => {
+          // Validation already ensured the view is known and the text is
+          // bounded. The broker's ring records the message for state
+          // readers; this binary has no logging backend, so the stdout
+          // buffer drained by `take_console_messages` is the console
+          // surface. The text may carry anything the page printed,
+          // including secrets: it rides stdout where the user asked for
+          // console output, and never a log line.
+          if self.state.apply_console_message(id, level, text.clone()) {
+            self
+              .console_pending
+              .push((id, browser_core::ConsoleEntry { level, text }));
+          }
+        }
         browser_protocol::Event::MediaMetadata {
           id,
           title,
@@ -333,6 +372,52 @@ impl ConsoleShell {
             log::debug!("dropped an authentication request for unknown view {id}");
           }
         }
+        browser_protocol::Event::DialogRequested {
+          id,
+          dialog_id,
+          kind,
+          message,
+          default_value,
+        } => {
+          // Validation already ensured the view is known. Content can only
+          // *request* a dialog; the user decides via `dialog`. The page's
+          // script stays blocked until the engine answers, so forgetting a
+          // request here would strand it — unknown-view drops are a
+          // validation concern, not a silent path. Message and default value
+          // are content-supplied text and never logged.
+          if self.state.request_dialog(id, dialog_id, kind, message, default_value) {
+            // Surface the arrival for binaries with no logging backend: the
+            // page's script stays blocked until the dialog is answered,
+            // which would otherwise read as a frozen tab. Kind only — the
+            // dialog's text never rides this buffer.
+            self.dialog_reports.push((id, kind));
+          } else {
+            log::debug!("dropped a dialog request for unknown view {id}");
+          }
+        }
+        browser_protocol::Event::DialogDismissed { id, dialog_id } => {
+          // The engine withdrew the dialog itself: its drop semantics
+          // already resolved it (alert → acknowledged, confirm/prompt →
+          // cancelled), so nothing rides back over the seam. Forget any UI
+          // the shell raised for it; a late decision for this id finds
+          // nothing held and changes nothing.
+          if self.state.resolve_dialog(id, dialog_id).is_none() {
+            log::debug!("dropped a dismissal notice for unknown view {id}");
+          }
+        }
+        browser_protocol::Event::NotificationRequested {
+          id,
+          notification_id,
+          title,
+          body,
+        } => {
+          // Validation already ensured the view is known and both strings
+          // are bounded. The console has no notification surface beyond
+          // stdout: the title and body are the page's message to the user,
+          // so they ride the drain like console text — and never a log
+          // line (same rule).
+          self.notification_pending.push((id, notification_id, title, body));
+        }
         browser_protocol::Event::Crashed { id } => {
           // A content-process crash is contained by design (the tab survives
           // in broker state; the session keeps running), but it must not be
@@ -346,11 +431,21 @@ impl ConsoleShell {
           self.crashed_tabs.push(id);
           self.state.mark_crashed(id);
         }
+        browser_protocol::Event::ImeContext { id, focused } => {
+          // A headless console has no input-method surface to offer, but
+          // the transition is still recorded in broker state so every shell
+          // keeps the same view of it; the log line serves any consumer
+          // that installs a logging backend.
+          log::debug!(
+            "view {id}: editable element {}",
+            if focused { "focused" } else { "blurred" }
+          );
+          self.state.set_ime_focused(id, focused);
+        }
         // Everything else is validated (hostile payloads still dropped
         // above) and then ignored: `FrameReady` and friends describe
-        // rendering a console cannot display, and there is no IME
-        // composition surface here. The tab list and URLs are the console's
-        // whole view of a page.
+        // rendering a console cannot display. The tab list and URLs are the
+        // console's whole view of a page.
         _ => {}
       }
     }
@@ -386,6 +481,35 @@ impl ConsoleShell {
   /// (ADR-0012 phase 1); the tab itself survives until the user acts on it.
   pub fn take_crashed_tabs(&mut self) -> Vec<browser_protocol::ViewId> {
     std::mem::take(&mut self.crashed_tabs)
+  }
+
+  /// Drain the content console messages seen since the last call to this
+  /// method, in arrival order. The console binary installs no logging
+  /// backend, so stdout is where page output surfaces: the binary drains
+  /// this after each prompt and reports each message there. The broker's
+  /// per-tab ring records the same messages for state readers; this buffer
+  /// is cleared by the drain, so each report reaches stdout exactly once.
+  pub fn take_console_messages(&mut self) -> Vec<(browser_protocol::ViewId, browser_core::ConsoleEntry)> {
+    std::mem::take(&mut self.console_pending)
+  }
+
+  /// Drain the dialog arrival reports seen since the last call to this
+  /// method, in arrival order as `(view, kind)`. The console binary installs
+  /// no logging backend, so stdout is where a page raising a dialog must
+  /// surface — the page's script blocks until it is answered, and silence
+  /// would read as a frozen tab. Cleared by the drain, so each report
+  /// reaches stdout exactly once.
+  pub fn take_dialog_reports(&mut self) -> Vec<(browser_protocol::ViewId, browser_protocol::DialogKind)> {
+    std::mem::take(&mut self.dialog_reports)
+  }
+
+  /// Drain the content notifications seen since the last call to this
+  /// method, in arrival order as `(view, notification id, title, body)`. The
+  /// console binary installs no logging backend, so stdout is where a page's
+  /// message to the user surfaces. Cleared by the drain, so each notice
+  /// reaches stdout exactly once.
+  pub fn take_notifications(&mut self) -> Vec<(browser_protocol::ViewId, u64, String, String)> {
+    std::mem::take(&mut self.notification_pending)
   }
 
   /// Permissions requested for a tab but not yet decided, in arrival
@@ -459,6 +583,63 @@ impl ConsoleShell {
       None => Command::CancelAuthentication { id, url, for_proxy },
     };
     self.send_command(command);
+    true
+  }
+
+  /// JavaScript dialogs awaiting a decision for a tab, in arrival order.
+  /// The REPL numbers the prompts from this. Message and default value are
+  /// content-supplied text: they render on stdout where the user asked to
+  /// see them, and never reach a log line.
+  pub fn pending_dialogs(&self, id: browser_protocol::ViewId) -> Vec<browser_core::PendingDialog> {
+    self.state.pending_dialogs(id).cloned().collect()
+  }
+
+  /// The user decided a held dialog for a tab: `accepted` is their
+  /// Ok/Cancel choice and `text` the prompt entry. Refused (returning
+  /// `false`, changing nothing) when the text exceeds the seam's bound —
+  /// refused rather than clamped — when the kind cannot express the
+  /// decision (cancelling an alert, accepting a prompt without text), or
+  /// when nothing is held under the id. A refusal leaves the dialog held so
+  /// the caller can correct itself; popping state first would leave shell
+  /// and engine disagreeing about what is still pending. A decision that
+  /// passes rides to the engine over the same seam as
+  /// `Command::DialogDecision`; only the dialog id is ever logged.
+  pub fn resolve_dialog(
+    &mut self,
+    id: browser_protocol::ViewId,
+    dialog_id: u64,
+    accepted: bool,
+    text: Option<String>,
+  ) -> bool {
+    if let Some(text) = &text
+      && !browser_protocol::is_valid_prompt_text(text)
+    {
+      log::debug!("refused an oversized dialog answer");
+      return false;
+    }
+    // Peek the kind before resolving: validity is judged against what is
+    // held, never against what the caller meant to answer.
+    let Some(kind) = self
+      .state
+      .pending_dialogs(id)
+      .find(|pending| pending.dialog_id == dialog_id)
+      .map(|pending| pending.kind)
+    else {
+      return false;
+    };
+    if !browser_protocol::is_valid_dialog_decision(kind, accepted, text.as_deref()) {
+      log::debug!("refused a decision its dialog kind cannot express");
+      return false;
+    }
+    // The record was just found and the decision is valid, so resolution
+    // cannot miss; the resolved record has no further use here.
+    let _ = self.state.resolve_dialog(id, dialog_id);
+    self.send_command(Command::DialogDecision {
+      id,
+      dialog_id,
+      accepted,
+      text,
+    });
     true
   }
 
@@ -548,6 +729,50 @@ impl Default for ConsoleShell {
   fn default() -> Self {
     Self::new()
   }
+}
+
+/// Format one content console message for stdout: `[tab <id>] console.<level>: <text>`,
+/// with the level spelled as the `console.*` method name that produced it
+/// (`log`, `debug`, …). The text is page output the user asked to see — it
+/// may span lines, and that is fine on stdout; what must never happen is
+/// the same text riding a log line, where a logging backend could file it
+/// away. Kept here (not in the binary) so its exact shape is testable.
+pub fn format_console_message(id: browser_protocol::ViewId, entry: &browser_core::ConsoleEntry) -> String {
+  let level = match entry.level {
+    browser_protocol::ConsoleLevel::Log => "log",
+    browser_protocol::ConsoleLevel::Debug => "debug",
+    browser_protocol::ConsoleLevel::Info => "info",
+    browser_protocol::ConsoleLevel::Warn => "warn",
+    browser_protocol::ConsoleLevel::Error => "error",
+    browser_protocol::ConsoleLevel::Trace => "trace",
+    browser_protocol::ConsoleLevel::Dir => "dir",
+    browser_protocol::ConsoleLevel::Table => "table",
+  };
+  format!("[tab {id}] console.{level}: {}", entry.text)
+}
+
+/// Format one dialog arrival report for stdout: `[tab <id>] content raised
+/// a {kind} dialog; ...`, with the kind spelled as the DOM method that
+/// raised it. Only the kind and view id ride this surface — the dialog's
+/// message is content-supplied text that belongs to the `pending` listing
+/// (and its answer), never to an unsolicited notification line. Kept here
+/// (not in the binary) so its exact shape is testable.
+pub fn format_dialog_report(id: browser_protocol::ViewId, kind: browser_protocol::DialogKind) -> String {
+  let kind = match kind {
+    browser_protocol::DialogKind::Alert => "alert",
+    browser_protocol::DialogKind::Confirm => "confirm",
+    browser_protocol::DialogKind::Prompt => "prompt",
+  };
+  format!("[tab {id}] content raised a {kind} dialog; the page is blocked until it is answered (see `pending {id}`)")
+}
+
+/// Format one content notification for stdout: `[tab <id>] notification
+/// <notification_id>: <title> — <body>`. The title and body are the page's
+/// message to the user — content the user asked to see, like console text —
+/// so they ride stdout here and never a log line. Kept here (not in the
+/// binary) so its exact shape is testable.
+pub fn format_notification(id: browser_protocol::ViewId, notification_id: u64, title: &str, body: &str) -> String {
+  format!("[tab {id}] notification {notification_id}: {title} — {body}")
 }
 
 #[cfg(test)]

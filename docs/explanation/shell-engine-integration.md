@@ -74,18 +74,23 @@ the engine; closing a view is the store's only eviction.
 Content-originated events pass through a bounded queue
 (`EVENT_QUEUE_CAPACITY`) before reaching the broker, so a flooded or
 compromised content process cannot grow broker memory without bound
-(ADR-0005). The drop policy when full, in order:
+(ADR-0005). The drop policy when full:
 
-1. Stale `ImeUpdate` commits go first — a newer commit supersedes an older
-    one, so the oldest is worthless.
-2. Otherwise eviction takes the oldest buffered event that is *not* a
+1. `FrameReady` is never dropped silently — a frame that cannot be queued
+    means the broker is not draining, so it is refused with a loud log
+    instead of evicting anything.
+2. Otherwise eviction takes the oldest buffered event that is neither a
     terminal signal (a load that completed or failed, or a crash report —
-    losing those is worse than losing a duplicate title update). If every
-    buffered event is terminal, the oldest goes anyway: the incoming event
-    still has to fit.
-3. `FrameReady` is never dropped silently — a frame that cannot be queued
-    means the broker is not draining, so it is logged loudly instead of
-    evicted like the others.
+    losing those is worse than losing a duplicate title update) nor a
+    prompt still awaiting the user's decision. If only prompts and
+    terminal signals remain, the oldest prompt goes before any terminal
+    signal; if every buffered event is terminal, the oldest goes anyway:
+    the incoming event still has to fit.
+
+The IME context report (`ImeContext`) carries no payload — a bool rides
+the view check alone — so it gets no special tier. Composition text never
+rides this queue at all: it travels broker-to-content on the command
+channel (see [`input-handling.md`](input-handling.md)).
 
 Every eviction logs sparsely; a flood is itself the signal. Payload sizes
 are capped independently by `browser-sandbox` validation on the receiving
@@ -115,6 +120,42 @@ is dropped). What the shell does with validated events:
 - **Crash**: recorded on the tab and logged; the session keeps running,
   and the viewport keeps the last frame until the user closes or reopens
   the tab.
+- **Console message**: recorded on the tab's bounded ring (oldest entries
+  evict past the cap, so a page printing in a loop cannot grow broker
+  memory). The windowed UI has no console surface yet, but broker state
+  tracks what pages printed; the console shell streams them to stdout
+  instead. Page output can carry anything — including secrets — so it is
+  presented only where the user asked for console output and never rides a
+  log line (adapters log level and size only).
+- **JavaScript dialog**: `DialogRequested` holds an alert/confirm/prompt on
+  the tab — the page's script is blocked until it is answered, so a shell
+  that forgets one silently reads as a frozen tab. Both frontends raise the
+  prompt (iced renders it above the viewport; the console shell lists it
+  under `pending <id>` and answers with `dialog <id> <n> ok [text]` or
+  `cancel`) and the decision rides back as `Command::DialogDecision`,
+  validated at every hop: a prompt acceptance needs its entry, a cancel
+  carries none. `DialogDismissed` is the engine withdrawing the dialog
+  itself — its drop semantics already resolved it (alert → acknowledged,
+  confirm/prompt → cancelled), so the shell only forgets the record and
+  nothing rides back. Message and default value are content-supplied text
+  and never ride a log line (only dialog ids do).
+- **Notification**: `NotificationRequested` is display-only — nothing on
+  the page waits for an answer, so the wire carries just bounded title and
+  body (Servo's richer fields — tag, actions, icons, sound flags — have no
+  seam here yet). The engine allocates a per-view monotonic id, so a shell
+  can refuse to act on a stale notice: the iced shell shows the selected
+  tab's newest notice as a toast whose close button carries the id it was
+  drawn for (a button rendered before a newer notice arrived cannot clear
+  that newer one), and the console shell streams notices to stdout like
+  console text. Title and body are content-supplied text — presented where
+  the user reads them, never on a log line.
+- **IME context**: the engine's report of which views hold a focused
+  editable element — payload-free, just the focus bit. The broker records
+  it per tab; the windowed UI consults it to decide whether to offer the
+  OS input method for the selected view, so preedit chatter cannot reach a
+  page with nothing to compose into. Composition text travels the other
+  direction, as input events on the command channel (see
+  [`input-handling.md`](input-handling.md)).
 - **Disconnect**: latched. A dead engine is reported once, not on every
   timer tick.
 

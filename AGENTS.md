@@ -221,10 +221,12 @@ back; every inbound event passes `browser-sandbox` validation.
   (`servo` feature) starts Servo's own WebDriver server behind the adapter
   (`src/webdriver.rs`): the engine loop drains driver commands alongside
   broker commands, acks input events per the message contract, and refuses
-  `NewWindow` in v1 (view ids belong to the broker's allocation). Dialog
-  tracking, script-evaluation interrupts, and real window geometry are
-  documented v1 gaps. The toggle is declared on whenever the server runs, so
-  reports never understate a session. `Request::CaptureFrame` remains served:
+  `NewWindow` in v1 (view ids belong to the broker's allocation). With the
+  port given, the short-lived modes also stay alive for the driver until it
+  shuts the session down or a termination signal ends them (ledger EG-09).
+  Dialog tracking, script-evaluation interrupts, and real window geometry
+  are documented v1 gaps. The toggle is declared on whenever the server
+  runs, so reports never understate a session. `Request::CaptureFrame` remains served:
   each request carries its own reply channel (ADR-0006, Servo's embedder
   pattern) and the broker answers exactly once on it — `Reply::Ok` with the
   store descriptor of the frame the engine last announced for that view

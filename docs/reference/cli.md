@@ -15,7 +15,8 @@ environment variables. Arguments are parsed by hand in
 2. **Headless report** — `--headless` or `ROWSER_HEADLESS=1`: print the
     opened-tab line and the declared feature table, log the security posture
     at info level (visible with `ROWSER_LOG=info`), then exit. The report
-    session opens `https://example.com`.
+    session opens `https://example.com`; with `--webdriver-port` it stays
+    alive afterwards instead — see below.
 3. **One-page engine session** — `--servo-url <URL>`: see below.
 4. **Windowed UI** — the default; when no display backend is available it
     fails with a hint to re-run headless.
@@ -28,7 +29,8 @@ in every mode rather than only in the ones that would use it.
 ### `--headless`
 
 Selects the text report mode (equivalent to `ROWSER_HEADLESS=1`). Exits 0
-after reporting; exits non-zero if the startup address was refused.
+after reporting — unless `--webdriver-port` keeps it alive (see below);
+exits non-zero if the startup address was refused.
 
 ### `--servo-url <URL>`
 
@@ -39,7 +41,8 @@ a session starts. The session drives the engine directly over the protocol
 seam (no broker shell), waits for a terminal load state or a hard
 wall-clock deadline — after a completed load, a short bounded window lets
 the page's paint land before the session ends, so a requested screenshot
-shows the loaded page rather than the pre-load blank — then prints:
+shows the loaded page rather than the pre-load blank — then prints; with
+`--webdriver-port` it stays alive afterwards instead — see below.
 
 ```text
 rowser: servo-url session
@@ -68,12 +71,16 @@ Hosts Servo's own WebDriver server for the session (ADR-0006). Requires the
 argument fails loudly in every mode. While the server runs, the declared
 automation feature is on, so reports never understate a session.
 
-The server lives and dies with its session, and no mode keeps a browser alive
-for a driver beyond its own: the headless report exits after printing,
-`--servo-url` ends when its page settles or the deadline hits, and only the
-windowed UI persists — where a session still needs a page already open,
-because the server's `NewSession` attaches to an existing browsing context
-instead of creating one (EG-09 in [engine-gaps.md](engine-gaps.md)).
+The windowed UI lives and dies with its session; the two short-lived modes
+also persist for a driver. After the headless report prints or the
+`--servo-url` page settles, the session stays alive instead of exiting: a
+driver can attach, navigate, and inspect while the process runs. It ends when
+the driver sends Servo's session shutdown (`DELETE /session/<id>/servo/shutdown`)
+or the process receives a termination signal; without either it would run
+indefinitely. The engine must have a page open before `NewSession` arrives,
+which these modes always guarantee — but upstream, session creation still
+attaches to an existing browsing context and cannot create one itself
+(EG-09 in [engine-gaps.md](engine-gaps.md)).
 
 ## Environment variables
 

@@ -12,6 +12,11 @@
 //! sending each command, so drain-on-wake never misses one. A `Shutdown`
 //! command ends the engine loop like any other exit.
 //!
+//! Session creation itself is upstream attach-only: `NewSession` waits (up
+//! to five minutes) for a browsing context that already exists — nothing in
+//! the handshake creates a page — so the entry crate keeps its short-lived
+//! modes alive while this server runs (ledger EG-09).
+//!
 //! Security posture — read before enabling:
 //! - Servo's server hardcodes a `0.0.0.0` bind (every interface, no
 //!   bind-address option): anyone reachable on the network can drive the
@@ -36,7 +41,12 @@
 //! Deliberate v1 gaps (documented, not hidden):
 //! - `NewWindow` is refused: view ids belong to the broker's allocation, and
 //!   a driver-created view with an unallocated id would break the protocol's
-//!   uniqueness contract. The driver sees its request time out.
+//!   uniqueness contract. The refusal drops the reply sender, which Servo's
+//!   server panics on (`IPC failure when creating new webview`) — reachable
+//!   only when a session is created while no view is open, which the entry
+//!   crate's keep-alive (EG-09) prevents; tripped anyway, a debug build
+//!   loses the server's dispatcher thread (every later request hangs) and a
+//!   release build (`panic = "abort"`) dies with it.
 //! - No user-prompt tracking: `CurrentUserPrompt` reports no prompt pending,
 //!   `HandleUserPrompt`/`GetAlertText` report none, and `SendAlertText` is
 //!   dropped. Pages that block on dialogs stall the driver until its timeout.
@@ -322,8 +332,8 @@ fn dispatch(
     WebDriverCommandMsg::NewWindow(_type_hint, sender) => {
       // Refused in v1: view ids belong to the broker's allocation scheme,
       // and a driver-created view with an unallocated id would break the
-      // protocol's uniqueness contract (see module docs). Dropping the
-      // sender lets the driver's request time out — visible, not silent.
+      // protocol's uniqueness contract. Dropping the sender panics Servo's
+      // waiting handshake (see module docs).
       log::warn!("WebDriver NewWindow is not supported yet; request dropped");
       drop(sender);
     }

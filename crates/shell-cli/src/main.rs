@@ -200,6 +200,30 @@ fn main() -> ExitCode {
         for id in shell.take_crashed_tabs() {
           println!("{BROWSER_NAME}: tab {id} crashed; its content process is gone");
         }
+        // Page console output surfaces here for the same reason as the
+        // lines above: this binary has no logging backend, so stdout is
+        // where it lands. The text is content the user asked to see (the
+        // console shell's whole point), and may carry anything the page
+        // printed — which is exactly why it rides stdout here and never a
+        // log line.
+        for (id, entry) in shell.take_console_messages() {
+          println!("{}", shell_cli::format_console_message(id, &entry));
+        }
+        // A dialog raised by content surfaces here for the same reason — and
+        // more urgently: the page's script stays blocked until it is
+        // answered, so an unreported arrival would read as a frozen tab.
+        // Only the kind rides this line; the dialog's text belongs to the
+        // `pending` listing where the user decides it.
+        for (id, kind) in shell.take_dialog_reports() {
+          println!("{}", shell_cli::format_dialog_report(id, kind));
+        }
+        // A page notification surfaces here for the same reason as console
+        // output: this binary has no logging backend, and the notice's
+        // title and body are the page's message to the user. They ride
+        // stdout here — the deliberate surface — and never a log line.
+        for (id, notification_id, title, body) in shell.take_notifications() {
+          println!("{}", shell_cli::format_notification(id, notification_id, &title, &body));
+        }
         if matches!(outcome, Outcome::Quit) {
           break;
         }

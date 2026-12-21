@@ -21,8 +21,13 @@ status summary is [architecture.md §Known gaps](../explanation/architecture.md#
 | EG-06 | scripting | No detached scripting contexts | no open work — ask decision with ADR-0014 |
 | EG-07 | extensions | No engine-side extension host | none by design |
 | EG-08 | sandbox | Servo ships no Windows containment profile | no tracker — ask recommended |
-| EG-09 | automation | A WebDriver session waits for an open page instead of opening one | not filed — embedder-side fix |
+| EG-09 | automation | A WebDriver session waits for an open page instead of opening one | not filed — worked around rowser-side |
 | EG-10 | sandbox | Confined runs leak their `/tmp/gaol.*` jail directory | not filed — cleanup belongs upstream |
+| EG-11 | storage | Profile JSON is written non-atomically; a kill mid-write truncates it and the next run resets to defaults | not filed — ADR-0015 builds around |
+| EG-12 | storage | No profile lock over `config_dir`; single-writer is the embedder's job | not filed — ADR-0015 builds around |
+| EG-13 | storage | Single directory seam: cache cannot be separated from persistent state in the pinned release | unreleased on main |
+| EG-14 | content | No embedder download seam: `<a download>` and attachment responses have no path to the user | [servo/servo#40210](https://github.com/servo/servo/issues/40210), open |
+| EG-15 | print | No embedder print API; there is no seam to build a print or PDF flow on | not filed — ask recommended |
 
 ## Lifecycle
 
@@ -221,20 +226,22 @@ status summary is [architecture.md §Known gaps](../explanation/architecture.md#
   (document activation → session history → new browsing context). Session
   creation is attach-only; nothing in the handshake creates a page.
 - **Impact:** a driver can only attach to a browser that already has a
-  loaded page. Short-lived modes make this fatal: rowser's headless report
-  exits after printing and `--servo-url` ends when its page settles, so a
-  session started alongside either is dead before a driver command lands.
-  The windowed UI persists, but its driver cannot mint views itself
-  (`NewWindow` is refused in v1 — view ids belong to the broker). rowser-
-  side status: [cli.md](cli.md) and
+  loaded page. Short-lived modes made this fatal: rowser's headless report
+  used to exit after printing and `--servo-url` ended when its page
+  settled, so a session started alongside either was dead before a driver
+  command landed. The windowed UI persists, but its driver cannot mint views
+  itself (`NewWindow` is refused in v1 — view ids belong to the broker).
+  rowser-side status: [cli.md](cli.md) and
   [architecture.md §Known gaps](../explanation/architecture.md#known-gaps).
-- **Build-around:** keep a page open and the session lives as long as the
-  browser does. A headless keep-alive while the server runs (pump until the
-  driver shuts down) is the candidate fix; until then the limit is
-  documented, not worked around.
+- **Build-around:** implemented 2026-12-20 — with `--webdriver-port`, both
+  short-lived modes now stay alive after their report or page settles,
+  ending on the driver's session shutdown (`DELETE /session/<id>/servo/shutdown`)
+  or a termination signal (per-mode behavior in [cli.md](cli.md)). A page
+  is always open by then, so an attach can land; `NewWindow` stays refused
+  (broker view-id allocation), so a driver still cannot mint views.
 - **Upstream:** not filed — the wait is inherent to the server's attach-only
   session handshake; the actionable half for embedders is keeping a page
-  open.
+  open, which rowser now does.
 
 ### EG-10 — confined runs leak their `/tmp/gaol.*` jail directory
 
@@ -255,3 +262,94 @@ status summary is [architecture.md §Known gaps](../explanation/architecture.md#
   lifting it — cleanup belongs upstream, not in rowser.
 - **Upstream:** not filed — the fix belongs in gaol itself; worth filing
   before any decision to lift ADR-0001's decline.
+
+### EG-11 — Profile JSON is written non-atomically; a kill mid-write truncates it
+
+- **Area:** storage
+- **Observed:** verified 2026-12-20 against Servo 0.9 (crates.io release).
+  Source-verified in the pinned release: `write_json_to_file` (servo-base)
+  is a plain `File::create` — truncate-and-write, no temp-file-plus-rename —
+  while `read_json_from_file` treats both open failures and deserialization
+  failures as warn + error, so callers fall back to declared defaults.
+- **Impact:** profile state (cookies, HSTS, localStorage, auth cache) written
+  at the moment of a crash or kill is lost and silently reset on the next
+  run — the engine's tolerance turns corruption into a logged warning and a
+  fresh profile, not an error.
+- **Build-around:** ADR-0015: the single-writer lock removes concurrent
+  interleaving, and documented deletion/recreation semantics treat "engine
+  state reset to defaults" as an expected outcome. rowser-owned files
+  (`rowser.json`) are written atomically rowser-side (temp file plus
+  rename); engine files cannot be made atomic from outside the seam.
+- **Upstream:** not filed — ADR-0015 builds around; temp-file-plus-rename
+  writes stay a candidate upstream ask.
+
+### EG-12 — No profile lock: single-writer over `config_dir` is the embedder's job
+
+- **Area:** storage
+- **Observed:** verified 2026-12-20 against Servo 0.9 (crates.io release).
+  Code search across the pinned release finds no lock, singleton, or
+  instance-coordination mechanism over `config_dir` — nothing stops two
+  processes pointing at the same profile directory. (Absence verified by
+  search; consistent with the engine's per-process design.)
+- **Impact:** two writers interleave their writes over shared files with no
+  coordination; combined with EG-11 the failure mode is silent state reset,
+  not an error. The engine's SQLite-backed stores keep SQLite's own file
+  locking; the JSON profile files have nothing.
+- **Build-around:** ADR-0015: rowser enforces single-writer at its seam with
+  an exclusive-create lock file in the profile root, reclaimed when the
+  holder is dead.
+- **Upstream:** not filed — single-writer is embedder policy; ADR-0015 owns
+  it.
+
+### EG-13 — Single directory seam: cache cannot be separated from persistent state
+
+- **Area:** storage
+- **Observed:** verified 2026-12-20 against Servo 0.9 (crates.io release).
+  `Opts` in the pinned release exposes exactly one location knob —
+  `config_dir`, plus a `temporary_storage` flag — so HTTP disk cache, image
+  cache, and persistent stores all share one directory. A split into
+  `cache_directory` / `storage_directory` exists on servo's `main` but is
+  unreleased.
+- **Impact:** rowser cannot honor a strict XDG separation (cache under
+  `$XDG_CACHE_HOME`, state under the config root) with the pinned engine;
+  everything deleted as "profile" includes cache, and a cache-only purge
+  means wiping the whole root or waiting for the engine split.
+- **Build-around:** ADR-0015 keeps a single root and documents the deviation;
+  its reconsideration triggers fire when the split ships in a pinned release.
+- **Upstream:** on servo `main` (`cache_directory` / `storage_directory`),
+  unreleased as of 2026-12-20 — watch for the release rather than file.
+
+### EG-14 — No embedder download seam: downloads have no path to the user
+
+- **Area:** content
+- **Observed:** verified 2026-12-20 against Servo 0.9 (crates.io release).
+  Source-verified in the pinned release: the embedder crate exposes no download
+  API at all — no `WebView` method, no delegate hook, no `Opts` knob. The only
+  internal trace is a CSP initiator mapping for download-initiated fetches in
+  servo-net; upstream, servoshell mishandles download-type responses
+  (`application/octet-stream`) instead of downloading them.
+- **Impact:** every download affordance a page offers — `<a download>`,
+  `Content-Disposition: attachment` — has no path to the user: no engine event
+  drives a downloads UI, and no seam hands the response to one.
+- **Build-around:** none at the embedder layer. Response body, progress, and
+  cancellation live in the engine's fetch stack, so intercepting navigations to
+  reimplement downloads would fork engine behaviour. Wait for the seam.
+- **Upstream:** [servo/servo#40210](https://github.com/servo/servo/issues/40210),
+  open — watch rather than file a duplicate.
+
+### EG-15 — No embedder print API: printing has no seam to build on
+
+- **Area:** print
+- **Observed:** verified 2026-12-20 against Servo 0.9 (crates.io release).
+  Source-verified in the pinned release: the embedder crate exposes no print
+  API — no `WebView` method, no delegate hook, no `Opts` knob; servo-base's
+  `PrintTree` is a debug tree printer, unrelated. Whether `window.print()`
+  does anything beyond satisfying test expectations is unverified; either way
+  there is no embedder-visible output path (preview, PDF, paper geometry).
+- **Impact:** rowser cannot offer print, print preview, or Save-as-PDF: the
+  engine has no seam through which paginated output could reach the embedder.
+- **Build-around:** none — printing is inherently an embedder feature (paper
+  size, preview UI, PDF writer) fed by engine-side pagination that does not
+  exist in the pinned release. Defer until the engine grows the seam.
+- **Upstream:** not filed — a tracker search of servo/servo surfaced no
+  embedder print API ask; filing one is the recommended next step.

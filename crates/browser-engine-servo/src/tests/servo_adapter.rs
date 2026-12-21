@@ -140,11 +140,11 @@ fn wheel_deltas_keep_their_units_and_point() {
 }
 
 /// Events the translator cannot represent are dropped rather than
-/// approximated: button codes without a page meaning, and key strings
-/// that are neither a single character nor a known named key. (NB: ""
-/// does *not* drop — keyboard-types parses it as an empty Character —
-/// so it is not used here; multi-character and control-character
-/// strings fail the parse.)
+/// approximated: button codes without a page meaning, key strings that
+/// are neither a single character nor a known named key, and over-long
+/// IME text. (NB: "" does *not* drop — keyboard-types parses it as an
+/// empty Character — so it is not used here; multi-character and
+/// control-character strings fail the parse.)
 #[test]
 fn unrepresentable_events_are_dropped() {
   for key in ["ab", "\u{0}"] {
@@ -168,6 +168,123 @@ fn unrepresentable_events_are_dropped() {
       })
       .is_none()
     );
+  }
+  // Over-long IME text is refused rather than truncated: a preedit or
+  // commit cut at the bound would hand the page wrong text.
+  let over_long = "x".repeat(browser_protocol::MAX_IME_TEXT_LEN + 1);
+  for ime in [
+    browser_protocol::ImeEvent::Composition {
+      state: browser_protocol::ImeCompositionState::Update,
+      text: over_long.clone(),
+    },
+    browser_protocol::ImeEvent::Commit(over_long),
+  ] {
+    assert!(servo_input_event(&browser_protocol::InputEvent::Ime(ime)).is_none());
+  }
+  // At the bound is fine, and a dismissal carries no text to bound.
+  let at_bound = "x".repeat(browser_protocol::MAX_IME_TEXT_LEN);
+  assert!(
+    servo_input_event(&browser_protocol::InputEvent::Ime(browser_protocol::ImeEvent::Commit(
+      at_bound
+    )))
+    .is_some()
+  );
+  assert!(
+    servo_input_event(&browser_protocol::InputEvent::Ime(
+      browser_protocol::ImeEvent::Dismissed
+    ))
+    .is_some()
+  );
+}
+
+/// IME events map onto Servo's seam one-to-one: each composition lifecycle
+/// phase becomes a `CompositionEvent` carrying the matching `CompositionState`
+/// and the full preedit text (an update replaces, it does not append), a
+/// commit passes through verbatim — including outside an active composition
+/// and the empty string — and a dismissal carries nothing.
+#[test]
+fn ime_events_map_onto_servos_seam() {
+  // The canonical lifecycle: Start with the empty initial preedit, Updates
+  // replacing it with the full current text, End committing it. Multi-byte
+  // scripts count in bytes, never characters.
+  let lifecycle = [
+    (
+      browser_protocol::ImeCompositionState::Start,
+      "",
+      CompositionState::Start,
+    ),
+    (
+      browser_protocol::ImeCompositionState::Update,
+      "に",
+      CompositionState::Update,
+    ),
+    (
+      browser_protocol::ImeCompositionState::Update,
+      "にほん",
+      CompositionState::Update,
+    ),
+    (
+      browser_protocol::ImeCompositionState::End,
+      "にほんご",
+      CompositionState::End,
+    ),
+  ];
+  for (state, text, expected_state) in lifecycle {
+    let event = servo_input_event(&browser_protocol::InputEvent::Ime(
+      browser_protocol::ImeEvent::Composition {
+        state,
+        text: text.to_string(),
+      },
+    ))
+    .expect("composition events map");
+    match event {
+      ServoInputEvent::Ime(ServoImeEvent::Composition(composition)) => {
+        assert_eq!(composition.state, expected_state);
+        assert_eq!(composition.data, text);
+      }
+      other => panic!("unexpected: {other:?}"),
+    }
+  }
+  // A commit travels verbatim, including when it arrives without a
+  // composition (Servo accepts it in that shape).
+  let commit = servo_input_event(&browser_protocol::InputEvent::Ime(browser_protocol::ImeEvent::Commit(
+    "候选".to_string(),
+  )))
+  .expect("commits map");
+  match commit {
+    ServoInputEvent::Ime(ServoImeEvent::Commit(text)) => assert_eq!(text, "候选"),
+    other => panic!("unexpected: {other:?}"),
+  }
+  // A dismissal carries no payload.
+  let dismissed = servo_input_event(&browser_protocol::InputEvent::Ime(
+    browser_protocol::ImeEvent::Dismissed,
+  ))
+  .expect("dismissals map");
+  match dismissed {
+    ServoInputEvent::Ime(ServoImeEvent::Dismissed) => {}
+    other => panic!("unexpected: {other:?}"),
+  }
+}
+
+// --- Console reporting (see `show_console_message` in `super`) ---
+
+/// Every Servo console level maps to its protocol counterpart, variant for
+/// variant: a renamed or collapsed mapping would silently change what the
+/// shells present, so each pair is pinned explicitly.
+#[test]
+fn console_levels_map_to_the_protocol_variant_for_variant() {
+  let pairs = [
+    (ConsoleLogLevel::Log, ConsoleLevel::Log),
+    (ConsoleLogLevel::Debug, ConsoleLevel::Debug),
+    (ConsoleLogLevel::Info, ConsoleLevel::Info),
+    (ConsoleLogLevel::Warn, ConsoleLevel::Warn),
+    (ConsoleLogLevel::Error, ConsoleLevel::Error),
+    (ConsoleLogLevel::Trace, ConsoleLevel::Trace),
+    (ConsoleLogLevel::Dir, ConsoleLevel::Dir),
+    (ConsoleLogLevel::Table, ConsoleLevel::Table),
+  ];
+  for (servo_level, expected) in pairs {
+    assert_eq!(map_console_level(servo_level), expected);
   }
 }
 
@@ -342,4 +459,191 @@ fn authentication_store_forgets_whole_views() {
   assert!(store.resolve(1, "https://b/", true).is_empty());
   // The other view is untouched.
   assert_eq!(store.resolve(2, "https://a/", false), vec![20]);
+}
+
+// --- Dialog seam policy (see `DialogStore` in `super`) ---
+//
+// The store is generic over the Servo control payload and control-id type,
+// so the hold/cap/id-allocation/withdrawal policy is pinned here with fake
+// payloads — the real dialog types cannot be constructed outside the `servo`
+// crate. The glue that feeds the store from `show_embedder_control` and
+// answers from `resolve_dialog` rides on top of these primitives.
+
+/// Ids start at 1 per view and are monotonic for the life of the view:
+/// allocating never reuses an id, even after the dialog it named is gone,
+/// and views allocate independently.
+#[test]
+fn dialog_store_allocates_monotonic_ids_per_view() {
+  let mut store: DialogStore<u32, u32> = DialogStore::default();
+
+  let HoldDialog::Held { dialog_id } = store.hold(1, 100, DialogKind::Alert, 10) else {
+    panic!("first hold must be accepted")
+  };
+  assert_eq!(dialog_id, 1, "ids start at 1 per view");
+
+  let HoldDialog::Held { dialog_id: second } = store.hold(1, 101, DialogKind::Confirm, 11) else {
+    panic!("second hold must be accepted")
+  };
+  assert_eq!(second, 2);
+
+  // A different view allocates from its own counter.
+  let HoldDialog::Held { dialog_id: other_view } = store.hold(2, 200, DialogKind::Prompt, 20) else {
+    panic!("other view's hold must be accepted")
+  };
+  assert_eq!(other_view, 1);
+
+  // Removing the first dialog does not recycle its id: the next hold for
+  // the same view gets 3.
+  assert_eq!(store.remove(1, 1), Some(10));
+  let HoldDialog::Held { dialog_id: third } = store.hold(1, 102, DialogKind::Alert, 12) else {
+    panic!("hold after removal must be accepted")
+  };
+  assert_eq!(third, 3);
+}
+
+/// The per-view cap bounds a view's TOTAL held dialogs: overflow is refused
+/// with the control handed back (so the caller drops it — Servo's Drop
+/// semantics resolve the dialog, never a hang). Other views keep accepting,
+/// and the refused arrival does not consume an id.
+#[test]
+fn dialog_store_refuses_past_the_cap() {
+  let mut store: DialogStore<u32, u32> = DialogStore::default();
+  for i in 0..MAX_HELD_DIALOGS_PER_VIEW as u32 {
+    assert!(matches!(
+      store.hold(1, i, DialogKind::Alert, i),
+      HoldDialog::Held { .. }
+    ));
+  }
+  // One past the cap: refused, control returned for the caller to drop.
+  assert!(matches!(
+    store.hold(1, 99, DialogKind::Prompt, 99),
+    HoldDialog::Refused(99)
+  ));
+  // A different view is unaffected.
+  assert!(matches!(
+    store.hold(2, 100, DialogKind::Confirm, 100),
+    HoldDialog::Held { .. }
+  ));
+}
+
+/// Peek reports the held kind without popping — the judgment a decision
+/// needs before the dialog leaves the store — and `None` for an id nothing
+/// is held under.
+#[test]
+fn dialog_store_peek_reports_kind_without_popping() {
+  let mut store: DialogStore<u32, u32> = DialogStore::default();
+  store.hold(1, 100, DialogKind::Alert, 10);
+  store.hold(1, 101, DialogKind::Prompt, 11);
+
+  assert_eq!(store.peek_kind(1, 1), Some(DialogKind::Alert));
+  assert_eq!(store.peek_kind(1, 2), Some(DialogKind::Prompt));
+  // Peek does not remove: the dialog is still there afterwards.
+  assert_eq!(store.remove(1, 1), Some(10));
+  assert_eq!(store.peek_kind(1, 1), None);
+  // Stale ids and unknown views report nothing.
+  assert_eq!(store.peek_kind(1, 99), None);
+  assert_eq!(store.peek_kind(404, 1), None);
+}
+
+/// `remove` takes exactly the dialog under its id and leaves the rest;
+/// a stale id or unknown view reports `None` without touching anything.
+#[test]
+fn dialog_store_removes_by_id_and_leaves_the_rest() {
+  let mut store: DialogStore<u32, u32> = DialogStore::default();
+  store.hold(1, 100, DialogKind::Alert, 10);
+  store.hold(1, 101, DialogKind::Confirm, 11);
+  store.hold(2, 200, DialogKind::Alert, 20);
+
+  assert_eq!(store.remove(1, 2), Some(11));
+  // The sibling survives; its id is untouched.
+  assert_eq!(store.peek_kind(1, 1), Some(DialogKind::Alert));
+  assert_eq!(store.remove(1, 1), Some(10));
+  // Nothing left under view 1: a further removal is stale.
+  assert_eq!(store.remove(1, 1), None);
+  // View 2 is untouched by view 1's decisions.
+  assert_eq!(store.remove(2, 1), Some(20));
+  assert_eq!(store.remove(404, 1), None);
+}
+
+/// `hide` matches by Servo's internal control id — the withdrawal path for
+/// `hide_embedder_control` — and returns the wire id with the control for
+/// the caller to drop and announce. An unheld control (a picker, an input
+/// method) or a stale withdrawal reports `None`.
+#[test]
+fn dialog_store_hide_matches_by_control_id() {
+  let mut store: DialogStore<u32, u32> = DialogStore::default();
+  store.hold(1, 100, DialogKind::Alert, 10);
+  store.hold(1, 101, DialogKind::Prompt, 11);
+
+  assert_eq!(store.hide(1, 101), Some((2, 11)));
+  // The hidden dialog's id is gone; its sibling survives.
+  assert_eq!(store.peek_kind(1, 2), None);
+  assert_eq!(store.peek_kind(1, 1), Some(DialogKind::Alert));
+  // A control id nothing is held under: an unheld control or stale.
+  assert_eq!(store.hide(1, 999), None);
+  assert_eq!(store.hide(404, 100), None);
+}
+
+/// A closing view's held dialogs are returned for dropping across the whole
+/// view — and never leak into another view's decisions.
+#[test]
+fn dialog_store_forgets_whole_views() {
+  let mut store: DialogStore<u32, u32> = DialogStore::default();
+  store.hold(1, 100, DialogKind::Alert, 10);
+  store.hold(1, 101, DialogKind::Confirm, 11);
+  store.hold(2, 200, DialogKind::Prompt, 20);
+
+  let mut forgotten = store.forget_view(1);
+  forgotten.sort_unstable();
+  assert_eq!(forgotten, vec![10, 11]);
+  // The closed view's dialogs are gone; decisions and withdrawals are stale.
+  assert_eq!(store.remove(1, 1), None);
+  assert_eq!(store.hide(1, 100), None);
+  // The other view is untouched.
+  assert_eq!(store.remove(2, 1), Some(20));
+}
+
+// The kind rules a decision must satisfy (the branch table `resolve_dialog`
+// enforces) are pinned with the function itself — see
+// `browser_protocol`'s `dialog_decision_validity_branches`.
+
+/// Notification ids are per-view and monotonic: each view counts from its
+/// own first id, interleaved allocations never cross views, and a view that
+/// has not allocated anything yet starts at 1. Pinned because a recycled or
+/// crossed id would let a shell's freshness comparison act on the wrong
+/// notice.
+#[test]
+fn notification_ids_are_per_view_and_monotonic() {
+  let mut ids = NotificationIds::default();
+  assert_eq!(ids.allocate(1), Some(1));
+  assert_eq!(ids.allocate(2), Some(1), "views count independently");
+  assert_eq!(ids.allocate(1), Some(2));
+  assert_eq!(ids.allocate(2), Some(2));
+  assert_eq!(ids.allocate(3), Some(1), "a fresh view starts at 1");
+}
+
+/// Forgetting a view drops its counter; a later view that reuses the same
+/// broker id counts from 1 again — the same lifecycle dialog ids have (a
+/// reopened tab's dialog ids start fresh), so no shell comparison ever spans
+/// two lives of one view. Forgetting an unknown view is a no-op.
+#[test]
+fn notification_ids_restart_after_forget() {
+  let mut ids = NotificationIds::default();
+  assert_eq!(ids.allocate(1), Some(1));
+  assert_eq!(ids.allocate(1), Some(2));
+  ids.forget(1);
+  assert_eq!(ids.allocate(1), Some(1), "the counter restarts for a new life");
+  ids.forget(404);
+}
+
+/// Id-space exhaustion is an explicit refusal (`None`), never a wrap that
+/// could recycle an id this view still uses. The counter is set directly:
+/// walking it to `u64::MAX` by allocation would take u64 iterations.
+#[test]
+fn notification_id_exhaustion_is_refused_not_wrapped() {
+  let mut ids = NotificationIds::default();
+  ids.next.insert(1, u64::MAX);
+  assert_eq!(ids.allocate(1), None, "exhaustion refuses rather than wraps");
+  // Other views are unaffected.
+  assert_eq!(ids.allocate(2), Some(1));
 }

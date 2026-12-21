@@ -190,9 +190,52 @@ fn address_field_syncs_from_engine_events() {
     tab_icons: HashMap::new(),
     synced_from: None,
     signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
   };
   send(&mut app, Message::EngineEvents);
   assert_eq!(app.address, "https://moved.example");
+}
+
+/// History availability reported by the engine lands on the tab, driving
+/// the back/forward buttons' enabled state.
+#[test]
+fn history_state_lands_on_the_tab() {
+  use browser_core::BrowserState;
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, _command_rx) = crossbeam_channel::unbounded();
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+  };
+
+  // A new tab starts with no steps in either direction.
+  let tab = app.shell.tab(0).expect("tab exists");
+  assert!(!tab.can_go_back && !tab.can_go_forward);
+
+  events_tx
+    .send(browser_protocol::Event::HistoryState {
+      id: 0,
+      can_go_back: true,
+      can_go_forward: false,
+    })
+    .expect("inject event");
+  send(&mut app, Message::EngineEvents);
+  let tab = app.shell.tab(0).expect("tab exists");
+  assert!(tab.can_go_back);
+  assert!(!tab.can_go_forward);
 }
 
 /// The engine poll must not clobber in-progress address edits: the field
@@ -217,6 +260,8 @@ fn engine_poll_preserves_address_edits_until_the_url_changes() {
     tab_icons: HashMap::new(),
     synced_from: None,
     signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
   };
 
   // First poll adopts the tab's URL (nothing synced yet).
@@ -277,6 +322,8 @@ fn the_viewport_handle_is_reused_until_a_new_frame_lands() {
     tab_icons: HashMap::new(),
     synced_from: None,
     signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
   };
 
   // Nothing painted yet: no handle, just the placeholder path.
@@ -347,6 +394,8 @@ fn tab_icon_handles_follow_the_favicon_generation() {
     tab_icons: HashMap::new(),
     synced_from: None,
     signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
   };
 
   // Nothing published yet: the strip holds no icon entry for the tab.
@@ -422,6 +471,8 @@ fn permission_prompt_decision_flow() {
     tab_icons: HashMap::new(),
     synced_from: None,
     signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
   };
   send(&mut app, Message::EngineEvents);
   assert_eq!(
@@ -440,6 +491,353 @@ fn permission_prompt_decision_flow() {
   assert!(app.shell.pending_permissions(0).is_empty());
   assert!(app.shell.has_permission(0, &browser_protocol::Permission::Camera));
   let _ = app.view(); // prompt gone
+}
+
+/// The dialog prompt appears for held requests on the selected tab; a
+/// decision answers the dialog, clears its record, and rides to the engine
+/// as `Command::DialogDecision`. Only an acceptance carries an entry — a
+/// cancel sends none.
+#[test]
+fn dialog_prompt_decision_flow() {
+  use browser_core::BrowserState;
+  use browser_protocol::Command;
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, command_rx) = crossbeam_channel::unbounded();
+  for (dialog_id, kind) in [(7u64, DialogKind::Alert), (8, DialogKind::Confirm)] {
+    events_tx
+      .send(browser_protocol::Event::DialogRequested {
+        id: 0,
+        dialog_id,
+        kind,
+        message: format!("message {dialog_id}"),
+        default_value: String::new(),
+      })
+      .expect("inject event");
+  }
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+  };
+  send(&mut app, Message::EngineEvents);
+  assert_eq!(app.shell.pending_dialogs(0).len(), 2, "both requests are held");
+  let _ = app.view(); // prompts rendered
+
+  // An alert acknowledges; the decision carries no entry.
+  send(
+    &mut app,
+    Message::DecideDialog {
+      dialog_id: 7,
+      accepted: true,
+    },
+  );
+  assert_eq!(app.shell.pending_dialogs(0).len(), 1, "the alert is answered");
+  match command_rx.recv().expect("decision command") {
+    Command::DialogDecision {
+      id,
+      dialog_id,
+      accepted,
+      text,
+    } => {
+      assert_eq!((id, dialog_id), (0, 7));
+      assert!(accepted);
+      assert_eq!(text, None, "an alert carries no entry");
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // A confirm's cancel is a decision too — and carries no entry.
+  send(
+    &mut app,
+    Message::DecideDialog {
+      dialog_id: 8,
+      accepted: false,
+    },
+  );
+  match command_rx.recv().expect("decision command") {
+    Command::DialogDecision {
+      dialog_id,
+      accepted,
+      text,
+      ..
+    } => {
+      assert_eq!(dialog_id, 8);
+      assert!(!accepted);
+      assert_eq!(text, None, "a cancel carries no entry");
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+  assert!(app.shell.pending_dialogs(0).is_empty(), "the record is cleared");
+  let _ = app.view(); // prompts gone
+}
+
+/// The notification toast appears for the selected tab's latest undismissed
+/// notice and clears when dismissed. Newest wins per view: two notices on
+/// one pump leave only the newer held, so a close button drawn from an
+/// earlier render carries a stale id — dismissing with it changes nothing,
+/// and only the held id clears the toast.
+#[test]
+fn notification_toast_flow() {
+  use browser_core::BrowserState;
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, _command_rx) = crossbeam_channel::unbounded();
+  for (notification_id, title) in [(5u64, "update available"), (6, "second notice")] {
+    events_tx
+      .send(browser_protocol::Event::NotificationRequested {
+        id: 0,
+        notification_id,
+        title: title.into(),
+        body: "restart to finish".into(),
+      })
+      .expect("inject event");
+  }
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+  };
+  send(&mut app, Message::EngineEvents);
+  let held = app.shell.notification(0).expect("the notice is held");
+  assert_eq!(held.0, 6, "newest wins per view");
+  let _ = app.view(); // toast rendered
+
+  // The stale close button (drawn while id 5 was the newest) changes nothing.
+  send(
+    &mut app,
+    Message::DismissNotification {
+      view: 0,
+      notification_id: 5,
+    },
+  );
+  assert!(app.shell.notification(0).is_some(), "a stale dismissal changes nothing");
+
+  // The held id clears the toast.
+  send(
+    &mut app,
+    Message::DismissNotification {
+      view: 0,
+      notification_id: 6,
+    },
+  );
+  assert!(app.shell.notification(0).is_none(), "the held id clears it");
+  let _ = app.view(); // toast gone
+}
+
+/// A prompt submission carries its entry: the typed text when the user
+/// edited the field, the page's pre-filled default otherwise (the field
+/// renders that default, so Ok must submit what it shows). An empty entry
+/// is still an entry; a cancel carries none. Entries are keyed by (view,
+/// dialog id) and pruned once the dialog is answered.
+#[test]
+fn prompt_dialog_submits_its_entry() {
+  use browser_core::BrowserState;
+  use browser_protocol::Command;
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, command_rx) = crossbeam_channel::unbounded();
+  let prompts = [(4u64, "ada"), (5, ""), (6, ""), (7, "x")];
+  for (dialog_id, default_value) in prompts {
+    events_tx
+      .send(browser_protocol::Event::DialogRequested {
+        id: 0,
+        dialog_id,
+        kind: DialogKind::Prompt,
+        message: "your name?".into(),
+        default_value: default_value.into(),
+      })
+      .expect("inject event");
+  }
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+  };
+  send(&mut app, Message::EngineEvents);
+  assert_eq!(app.shell.pending_dialogs(0).len(), prompts.len());
+  let _ = app.view(); // every prompt renders its entry field
+
+  // Unedited: the page's default rides as the entry.
+  send(
+    &mut app,
+    Message::DecideDialog {
+      dialog_id: 4,
+      accepted: true,
+    },
+  );
+  match command_rx.recv().expect("decision command") {
+    Command::DialogDecision { dialog_id, text, .. } => {
+      assert_eq!(dialog_id, 4);
+      assert_eq!(text.as_deref(), Some("ada"));
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // Edited: the typed entry replaces the default.
+  send(
+    &mut app,
+    Message::DialogTextChanged {
+      view: 0,
+      dialog_id: 5,
+      value: "paris".into(),
+    },
+  );
+  assert_eq!(app.dialog_inputs.get(&(0, 5)).map(String::as_str), Some("paris"));
+  send(
+    &mut app,
+    Message::DecideDialog {
+      dialog_id: 5,
+      accepted: true,
+    },
+  );
+  match command_rx.recv().expect("decision command") {
+    Command::DialogDecision { dialog_id, text, .. } => {
+      assert_eq!(dialog_id, 5);
+      assert_eq!(text.as_deref(), Some("paris"));
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+  assert!(app.dialog_inputs.is_empty(), "the answered entry is pruned");
+
+  // Unedited and empty: an empty entry is still an entry.
+  send(
+    &mut app,
+    Message::DecideDialog {
+      dialog_id: 6,
+      accepted: true,
+    },
+  );
+  match command_rx.recv().expect("decision command") {
+    Command::DialogDecision { dialog_id, text, .. } => {
+      assert_eq!(dialog_id, 6);
+      assert_eq!(text.as_deref(), Some(""));
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // Cancelled: no entry rides, whatever the field showed.
+  send(
+    &mut app,
+    Message::DecideDialog {
+      dialog_id: 7,
+      accepted: false,
+    },
+  );
+  match command_rx.recv().expect("decision command") {
+    Command::DialogDecision {
+      dialog_id,
+      accepted,
+      text,
+      ..
+    } => {
+      assert_eq!(dialog_id, 7);
+      assert!(!accepted);
+      assert_eq!(text, None);
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+  assert!(app.shell.pending_dialogs(0).is_empty());
+}
+
+/// Every dialog kind renders its prompt — an alert with Ok only, a confirm
+/// with Cancel and Ok, a prompt with its entry field — without panicking.
+#[test]
+fn every_dialog_kind_renders_its_prompt() {
+  use browser_core::BrowserState;
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, _command_rx) = crossbeam_channel::unbounded();
+  for (dialog_id, kind) in [
+    (1u64, DialogKind::Alert),
+    (2, DialogKind::Confirm),
+    (3, DialogKind::Prompt),
+  ] {
+    events_tx
+      .send(browser_protocol::Event::DialogRequested {
+        id: 0,
+        dialog_id,
+        kind,
+        message: "hello".into(),
+        default_value: "default".into(),
+      })
+      .expect("inject event");
+  }
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+  };
+  send(&mut app, Message::EngineEvents);
+  assert_eq!(app.shell.pending_dialogs(0).len(), 3);
+  let _ = app.view(); // every kind's prompt renders
+}
+
+/// Deciding a dialog with no tab selected is a no-op, not a panic. An entry
+/// typed for a dialog the shell does not hold is inserted and pruned within
+/// the same update — the map never carries orphans.
+#[test]
+fn decide_dialog_with_no_selection_is_ignored() {
+  let mut app = App::default();
+  send(
+    &mut app,
+    Message::DecideDialog {
+      dialog_id: 1,
+      accepted: true,
+    },
+  );
+  assert!(app.shell.tab_urls().is_empty());
+  assert!(app.dialog_inputs.is_empty());
+
+  send(
+    &mut app,
+    Message::DialogTextChanged {
+      view: 9_999,
+      dialog_id: 1,
+      value: "x".into(),
+    },
+  );
+  assert!(app.dialog_inputs.is_empty(), "an orphan entry is pruned at once");
 }
 
 #[test]
@@ -462,7 +860,6 @@ fn view_builds_for_every_branch() {
 fn every_permission_has_a_label() {
   let permissions = [
     Permission::Geolocation,
-    Permission::ClipboardRead,
     Permission::Camera,
     Permission::Microphone,
     Permission::Notifications,
@@ -729,13 +1126,19 @@ struct ViewportHarness {
 
 impl ViewportHarness {
   fn new(frame_width: u32, frame_height: u32) -> Self {
-    Self::with_content(iced::widget::space::Space::new().into(), frame_width, frame_height)
+    Self::with_content(
+      iced::widget::space::Space::new().into(),
+      frame_width,
+      frame_height,
+      false,
+    )
   }
 
   /// Same, with a caller-chosen content element (the capture-guard tests
-  /// need one that claims events).
-  fn with_content(content: Element<'static, Message>, frame_width: u32, frame_height: u32) -> Self {
-    let viewport = Viewport::new(content, frame_width, frame_height);
+  /// need one that claims events) and the engine's editable-focus report
+  /// (`ime_enabled`: whether the widget offers the OS input method).
+  fn with_content(content: Element<'static, Message>, frame_width: u32, frame_height: u32, ime_enabled: bool) -> Self {
+    let viewport = Viewport::new(content, frame_width, frame_height, ime_enabled);
     let widget: &dyn Widget<Message, iced::Theme, iced::Renderer> = &viewport;
     let tree = Tree {
       tag: widget.tag(),
@@ -782,6 +1185,38 @@ impl ViewportHarness {
       );
     }
     messages
+  }
+
+  /// Deliver one event, also returning the shell's final input-method state
+  /// — what the widget asked the runtime to do with the OS input method.
+  fn send_with_ime_state(&mut self, event: &Event) -> (Vec<Message>, iced::advanced::input_method::InputMethod) {
+    let bounds = Rectangle {
+      x: 0.0,
+      y: 0.0,
+      width: 800.0,
+      height: 600.0,
+    };
+    let node = layout::Node::new(Size::new(800.0, 600.0));
+    let layout = Layout::new(&node);
+    let mut messages = Vec::new();
+    let mut clipboard = iced::advanced::clipboard::Null;
+    let widget: &mut dyn Widget<Message, iced::Theme, iced::Renderer> = &mut self.viewport;
+    let ime_state;
+    {
+      let mut shell = IcedShell::new(&mut messages);
+      widget.update(
+        &mut self.tree,
+        event,
+        layout,
+        mouse::Cursor::Unavailable,
+        &self.renderer,
+        &mut clipboard,
+        &mut shell,
+        &bounds,
+      );
+      ime_state = shell.input_method().clone();
+    }
+    (messages, ime_state)
   }
 }
 
@@ -1086,7 +1521,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CaptureOnRelease 
 /// that began elsewhere never leaks into the page.
 #[test]
 fn a_captured_release_still_reaches_an_armed_press() {
-  let mut harness = ViewportHarness::with_content(Element::new(CaptureOnRelease), 1600, 900);
+  let mut harness = ViewportHarness::with_content(Element::new(CaptureOnRelease), 1600, 900, false);
   harness.send(&left_press(), Some(Point { x: 400.0, y: 300.0 }));
   match harness
     .send(&left_release(), Some(Point { x: 400.0, y: 300.0 }))
@@ -1104,7 +1539,7 @@ fn a_captured_release_still_reaches_an_armed_press() {
   }
 
   // Nothing armed: the same capture drops the release entirely.
-  let mut idle = ViewportHarness::with_content(Element::new(CaptureOnRelease), 1600, 900);
+  let mut idle = ViewportHarness::with_content(Element::new(CaptureOnRelease), 1600, 900, false);
   assert!(
     idle
       .send(&left_release(), Some(Point { x: 400.0, y: 300.0 }))
@@ -1299,9 +1734,9 @@ fn keyboard_listener_routes_only_uncaptured_key_events() {
     repeat: false,
   });
   // Captured: a widget (the address bar, say) owns the key.
-  assert!(keyboard_event_to_message(pressed.clone(), Status::Captured, iced::window::Id::unique()).is_none());
+  assert!(runtime_event_to_message(pressed.clone(), Status::Captured, iced::window::Id::unique()).is_none());
   // Ignored: the page gets it.
-  match keyboard_event_to_message(pressed, Status::Ignored, iced::window::Id::unique()) {
+  match runtime_event_to_message(pressed, Status::Ignored, iced::window::Id::unique()) {
     Some(Message::Input(InputEvent::Key {
       key,
       pressed,
@@ -1317,7 +1752,7 @@ fn keyboard_listener_routes_only_uncaptured_key_events() {
   }
   // Non-key events are not the listener's business, captured or not.
   let moved = Event::Mouse(mouse::Event::CursorEntered);
-  assert!(keyboard_event_to_message(moved, Status::Ignored, iced::window::Id::unique()).is_none());
+  assert!(runtime_event_to_message(moved, Status::Ignored, iced::window::Id::unique()).is_none());
 }
 
 /// A release must travel under the same key string as its press: a
@@ -1337,7 +1772,7 @@ fn key_releases_mirror_their_presses() {
     location: iced::keyboard::Location::Standard,
     modifiers: Modifiers::SHIFT,
   });
-  match keyboard_event_to_message(shifted, Status::Ignored, iced::window::Id::unique()) {
+  match runtime_event_to_message(shifted, Status::Ignored, iced::window::Id::unique()) {
     Some(Message::Input(InputEvent::Key {
       key,
       pressed,
@@ -1360,7 +1795,7 @@ fn key_releases_mirror_their_presses() {
     location: iced::keyboard::Location::Standard,
     modifiers: Modifiers::CTRL | Modifiers::SHIFT,
   });
-  match keyboard_event_to_message(ctrl_combo, Status::Ignored, iced::window::Id::unique()) {
+  match runtime_event_to_message(ctrl_combo, Status::Ignored, iced::window::Id::unique()) {
     Some(Message::Input(InputEvent::Key { key, .. })) => assert_eq!(key, "a"),
     other => panic!("unexpected: {other:?}"),
   }
@@ -1379,10 +1814,10 @@ fn releases_without_a_key_string_and_modifier_only_events_are_dropped() {
     location: iced::keyboard::Location::Standard,
     modifiers: Modifiers::NONE,
   });
-  assert!(keyboard_event_to_message(unidentified_release, Status::Ignored, iced::window::Id::unique()).is_none());
+  assert!(runtime_event_to_message(unidentified_release, Status::Ignored, iced::window::Id::unique()).is_none());
 
   let modifiers_only = Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::CTRL));
-  assert!(keyboard_event_to_message(modifiers_only, Status::Ignored, iced::window::Id::unique()).is_none());
+  assert!(runtime_event_to_message(modifiers_only, Status::Ignored, iced::window::Id::unique()).is_none());
 }
 
 /// Input routes to the selected tab only: with no selection it goes
@@ -1404,6 +1839,8 @@ fn input_routes_to_the_selected_tab_only() {
     tab_icons: HashMap::new(),
     synced_from: None,
     signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
   };
 
   // No selection: the event goes nowhere.
@@ -1483,4 +1920,405 @@ fn unresolvable_address_opens_nothing() {
   send(&mut app, Message::Navigate);
   assert!(app.shell.tab_urls().is_empty());
   assert_eq!(app.selected, None);
+}
+
+/// Build an app wired to channels the test controls: `tabs` tabs are
+/// created (ids `0 .. tabs`), and the engine reports an editable focus
+/// only for the views named in `focused`. Returns the app, the shell's
+/// command channel (to observe IME commands) and the engine's event
+/// channel (to inject `ImeContext` focus reports).
+fn ime_test_app(
+  tabs: usize,
+  focused: &[ViewId],
+) -> (
+  App,
+  crossbeam_channel::Receiver<browser_protocol::Command>,
+  crossbeam_channel::Sender<browser_protocol::Event>,
+) {
+  let mut state = browser_core::BrowserState::default();
+  for _ in 0..tabs {
+    state.new_tab("https://example.com".into());
+  }
+  for &id in focused {
+    assert!(
+      state.set_ime_focused(id, true),
+      "the broker records the engine's focus report"
+    );
+  }
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, command_rx) = crossbeam_channel::unbounded();
+  let app = App {
+    shell: Shell::with_channels(state, shell_tx, events_rx),
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+  };
+  (app, command_rx, events_tx)
+}
+
+/// Assert the next command is an IME composition step for `id`.
+fn assert_composition_command(
+  rx: &crossbeam_channel::Receiver<browser_protocol::Command>,
+  id: ViewId,
+  state: browser_protocol::ImeCompositionState,
+  text: &str,
+) {
+  match rx.try_recv() {
+    Ok(browser_protocol::Command::InputEvent {
+      id: received_id,
+      event:
+        InputEvent::Ime(browser_protocol::ImeEvent::Composition {
+          state: got_state,
+          text: got_text,
+        }),
+    }) => {
+      assert_eq!(received_id, id);
+      assert_eq!(got_state, state);
+      assert_eq!(got_text, text);
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+}
+
+/// Assert no further commands are pending.
+fn assert_no_commands(rx: &crossbeam_channel::Receiver<browser_protocol::Command>) {
+  assert!(rx.try_recv().is_err(), "an unexpected command was emitted");
+}
+
+/// Input-method events travel the uncaptured-runtime-event road like keys:
+/// a captured IME session belongs to the widget that owns it, an ignored
+/// one reaches the app (which decides whether it belongs to the page).
+#[test]
+fn input_method_events_reach_the_app_only_when_uncaptured() {
+  use iced::advanced::input_method::Event as ImeSession;
+
+  let opened = Event::InputMethod(ImeSession::Opened);
+  assert!(runtime_event_to_message(opened, Status::Captured, iced::window::Id::unique()).is_none());
+
+  match runtime_event_to_message(
+    Event::InputMethod(ImeSession::Commit("a".into())),
+    Status::Ignored,
+    iced::window::Id::unique(),
+  ) {
+    Some(Message::InputMethod(ImeSession::Commit(text))) => assert_eq!(text, "a"),
+    other => panic!("unexpected: {other:?}"),
+  }
+}
+
+/// The full composition lifecycle: the first preedit opens a composition
+/// with Servo's canonical start-then-update sequence, later preedits
+/// replace it, a cleared preedit is an empty update, and a commit ends it
+/// carrying its text. After the end, the next preedit starts over.
+#[test]
+fn ime_lifecycle_maps_onto_the_engine_seam() {
+  use iced::advanced::input_method::Event as ImeSession;
+
+  let (mut app, command_rx, _events_tx) = ime_test_app(1, &[0]);
+
+  // First preedit: start (empty initial value), then the full update.
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("にほん".into(), None)),
+  );
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "にほん");
+  assert!(app.ime_composing);
+
+  // A later preedit replaces the in-flight one (the range is ignored: the
+  // engine's seam carries the full text, not cursor positions).
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("にほんご".into(), Some(0..3))),
+  );
+  assert_composition_command(
+    &command_rx,
+    0,
+    browser_protocol::ImeCompositionState::Update,
+    "にほんご",
+  );
+
+  // A cleared preedit inside a composition: an empty update.
+  send(&mut app, Message::InputMethod(ImeSession::Preedit(String::new(), None)));
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "");
+
+  // A commit ends the composition carrying its text.
+  send(&mut app, Message::InputMethod(ImeSession::Commit("日本語".into())));
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::End, "日本語");
+  assert!(!app.ime_composing);
+
+  // After the end, a fresh preedit starts a new composition from scratch.
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("かんじ".into(), None)),
+  );
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "かんじ");
+  assert_no_commands(&command_rx);
+}
+
+/// A commit outside any composition commits directly — Servo accepts a
+/// commit without an active composition (a candidate picked outright).
+#[test]
+fn commit_without_a_composition_commits_directly() {
+  use iced::advanced::input_method::Event as ImeSession;
+
+  let (mut app, command_rx, _events_tx) = ime_test_app(1, &[0]);
+  send(&mut app, Message::InputMethod(ImeSession::Commit("x".into())));
+  match command_rx.try_recv() {
+    Ok(browser_protocol::Command::InputEvent {
+      id,
+      event: InputEvent::Ime(browser_protocol::ImeEvent::Commit(text)),
+    }) => {
+      assert_eq!(id, 0);
+      assert_eq!(text, "x");
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+  assert!(!app.ime_composing);
+}
+
+/// A session that closes mid-composition abandons it (dismissed, not
+/// committed); a close outside one has nothing to drop.
+#[test]
+fn a_closed_session_dismisses_an_open_composition() {
+  use iced::advanced::input_method::Event as ImeSession;
+
+  let (mut app, command_rx, _events_tx) = ime_test_app(1, &[0]);
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("にほん".into(), None)),
+  );
+  // Drain the start-then-update pair.
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "にほん");
+
+  send(&mut app, Message::InputMethod(ImeSession::Closed));
+  match command_rx.try_recv() {
+    Ok(browser_protocol::Command::InputEvent {
+      id,
+      event: InputEvent::Ime(browser_protocol::ImeEvent::Dismissed),
+    }) => assert_eq!(id, 0),
+    other => panic!("unexpected command: {other:?}"),
+  }
+  assert!(!app.ime_composing);
+
+  // Closed outside a composition: nothing to abandon, nothing sent.
+  send(&mut app, Message::InputMethod(ImeSession::Closed));
+  assert_no_commands(&command_rx);
+}
+
+/// A session reopening without a close in between starts over: the open
+/// alone tells the engine nothing, and the next preedit opens a fresh
+/// composition rather than updating the stale one.
+#[test]
+fn a_reopened_session_starts_over() {
+  use iced::advanced::input_method::Event as ImeSession;
+
+  let (mut app, command_rx, _events_tx) = ime_test_app(1, &[0]);
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("にほん".into(), None)),
+  );
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "にほん");
+
+  send(&mut app, Message::InputMethod(ImeSession::Opened));
+  assert!(!app.ime_composing);
+  assert_no_commands(&command_rx);
+
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("かんじ".into(), None)),
+  );
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "かんじ");
+}
+
+/// IME events reach the page only while the engine reports a focused
+/// editable element for the selected view: without that report, preedit
+/// chatter would land on a page with nothing to compose into. With no
+/// selection there is no view to deliver to either — and an open
+/// composition's tracking is forgotten rather than kept stale.
+#[test]
+fn ime_events_need_an_editable_focus_and_a_selection() {
+  use iced::advanced::input_method::Event as ImeSession;
+
+  // No editable focus reported for the tab.
+  let (mut app, command_rx, _events_tx) = ime_test_app(1, &[]);
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("にほん".into(), None)),
+  );
+  send(&mut app, Message::InputMethod(ImeSession::Commit("かんじ".into())));
+  assert_no_commands(&command_rx);
+  assert!(!app.ime_composing);
+
+  // Focus returns, but no tab is selected: still nowhere to deliver.
+  let (mut app, command_rx, _events_tx) = ime_test_app(1, &[0]);
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("にほん".into(), None)),
+  );
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "にほん");
+  app.selected = None;
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("かんじ".into(), None)),
+  );
+  assert_no_commands(&command_rx);
+  assert!(!app.ime_composing, "the stale composition tracking was kept");
+}
+
+/// The engine's `ImeContext` reports drive the gate: focus lost mid-
+/// composition halts delivery (and resets the tracking on the next
+/// event), focus regained resumes with a fresh composition.
+#[test]
+fn engine_ime_context_reports_drive_the_gate() {
+  use iced::advanced::input_method::Event as ImeSession;
+
+  let (mut app, command_rx, events_tx) = ime_test_app(1, &[0]);
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("にほん".into(), None)),
+  );
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "にほん");
+
+  // The editable element loses focus mid-composition.
+  events_tx
+    .send(browser_protocol::Event::ImeContext { id: 0, focused: false })
+    .expect("inject event");
+  send(&mut app, Message::EngineEvents);
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("かんじ".into(), None)),
+  );
+  assert_no_commands(&command_rx);
+  assert!(!app.ime_composing, "the tracking survived a lost focus");
+
+  // Focus returns: the next preedit starts a fresh composition.
+  events_tx
+    .send(browser_protocol::Event::ImeContext { id: 0, focused: true })
+    .expect("inject event");
+  send(&mut app, Message::EngineEvents);
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("かんじ".into(), None)),
+  );
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "かんじ");
+}
+
+/// A composition never spans tabs: switching selection forgets the
+/// previous view's open composition, so a commit on the new tab commits
+/// directly instead of ending a composition that belongs to another page.
+#[test]
+fn switching_tabs_forgets_an_open_composition() {
+  use iced::advanced::input_method::Event as ImeSession;
+
+  let (mut app, command_rx, _events_tx) = ime_test_app(2, &[0, 1]);
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("にほん".into(), None)),
+  );
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "にほん");
+
+  send(&mut app, Message::SelectTab(1));
+  assert!(!app.ime_composing);
+
+  send(&mut app, Message::InputMethod(ImeSession::Commit("kan".into())));
+  match command_rx.try_recv() {
+    Ok(browser_protocol::Command::InputEvent {
+      id,
+      event: InputEvent::Ime(browser_protocol::ImeEvent::Commit(text)),
+    }) => {
+      assert_eq!(id, 1, "the commit must reach the selected tab");
+      assert_eq!(text, "kan");
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+}
+
+/// Closing the selected tab forgets its composition tracking; the
+/// surviving neighbour keeps receiving events (its own fresh session).
+#[test]
+fn closing_the_selected_tab_forgets_an_open_composition() {
+  use iced::advanced::input_method::Event as ImeSession;
+
+  let (mut app, command_rx, _events_tx) = ime_test_app(2, &[0, 1]);
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("にほん".into(), None)),
+  );
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 0, browser_protocol::ImeCompositionState::Update, "にほん");
+
+  send(&mut app, Message::CloseTab(0));
+  match command_rx.try_recv() {
+    Ok(browser_protocol::Command::CloseView { id }) => assert_eq!(id, 0),
+    other => panic!("unexpected command after close: {other:?}"),
+  }
+  assert!(!app.ime_composing);
+  assert_eq!(app.selected, Some(1));
+
+  // The survivor starts its own composition fresh.
+  send(
+    &mut app,
+    Message::InputMethod(ImeSession::Preedit("かんじ".into(), None)),
+  );
+  assert_composition_command(&command_rx, 1, browser_protocol::ImeCompositionState::Start, "");
+  assert_composition_command(&command_rx, 1, browser_protocol::ImeCompositionState::Update, "かんじ");
+}
+
+/// The viewport offers the OS input method only while the engine reports a
+/// focused editable element, and only on the redraw cadence iced honors
+/// requests on: no request without focus, no request outside redraws.
+#[test]
+fn viewport_offers_the_input_method_only_for_a_focused_page() {
+  use iced::advanced::input_method::InputMethod;
+
+  let redraw = || Event::Window(iced::window::Event::RedrawRequested(std::time::Instant::now()));
+
+  // Focus reported: the redraw asks for the input method at the widget's
+  // bounds, with no overlay (the page draws its own preedit).
+  let mut focused = ViewportHarness::with_content(iced::widget::space::Space::new().into(), 1600, 900, true);
+  let (_, state) = focused.send_with_ime_state(&redraw());
+  match state {
+    InputMethod::Enabled {
+      cursor,
+      purpose,
+      preedit,
+    } => {
+      assert_eq!(
+        cursor,
+        Rectangle {
+          x: 0.0,
+          y: 0.0,
+          width: 800.0,
+          height: 600.0
+        }
+      );
+      assert_eq!(purpose, iced::advanced::input_method::Purpose::Normal);
+      assert_eq!(preedit, None);
+    }
+    other => panic!("unexpected input method state: {other:?}"),
+  }
+
+  // No focus reported: the same redraw asks nothing.
+  let mut unfocused = ViewportHarness::new(1600, 900);
+  let (_, state) = unfocused.send_with_ime_state(&redraw());
+  assert_eq!(state, InputMethod::Disabled);
+
+  // Outside a redraw, even a focused page asks nothing: iced honors input
+  // method requests only during RedrawRequested.
+  let (_, state) = focused.send_with_ime_state(&left_press());
+  assert_eq!(state, InputMethod::Disabled);
 }
