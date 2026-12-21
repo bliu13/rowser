@@ -309,13 +309,12 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
       }
       true
     }
-    Event::ImeUpdate { id, text } => {
+    // The IME context report carries no payload — a bool rides the view
+    // check alone; composition text travels the other direction, as an
+    // input event (broker-originated, not validated here).
+    Event::ImeContext { id, .. } => {
       if !known_views(*id) {
-        log::warn!("dropped ImeUpdate for unknown view {id}");
-        return false;
-      }
-      if (text.len() as u64) > limits.max_string {
-        log::warn!("dropped oversized ImeUpdate for view {id}");
+        log::warn!("dropped ImeContext for unknown view {id}");
         return false;
       }
       true
@@ -328,6 +327,59 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
       if (title.len() as u64) > limits.max_string {
         log::warn!("dropped oversized TitleChanged for view {id}");
         return false;
+      }
+      true
+    }
+    Event::ConsoleMessage { id, text, .. } => {
+      if !known_views(*id) {
+        log::warn!("dropped ConsoleMessage for unknown view {id}");
+        return false;
+      }
+      // The text is content-supplied like titles and URLs — and a page
+      // printing in a loop can produce it at any size, so this ceiling is
+      // what keeps the broker's memory bounded. Rejections never echo the
+      // payload: console output can carry anything, including secrets.
+      if (text.len() as u64) > limits.max_string {
+        log::warn!("dropped oversized ConsoleMessage for view {id}");
+        return false;
+      }
+      true
+    }
+    Event::DialogRequested {
+      id,
+      message,
+      default_value,
+      ..
+    } => {
+      if !known_views(*id) {
+        log::warn!("dropped DialogRequested for unknown view {id}");
+        return false;
+      }
+      // Both strings are content-supplied and may carry anything the page
+      // put there — never echo them into logs. A page raising dialogs in a
+      // loop can produce them at any size, so both ride the string ceiling.
+      for field in [message, default_value] {
+        if (field.len() as u64) > limits.max_string {
+          log::warn!("dropped oversized DialogRequested for view {id}");
+          return false;
+        }
+      }
+      true
+    }
+    Event::NotificationRequested { id, title, body, .. } => {
+      if !known_views(*id) {
+        log::warn!("dropped NotificationRequested for unknown view {id}");
+        return false;
+      }
+      // Both strings are content-supplied and may carry anything the page
+      // put there — never echo them into logs. A page minting notifications
+      // in a loop can produce them at any size, so both ride the string
+      // ceiling; one oversized field sinks the whole event.
+      for field in [title, body] {
+        if (field.len() as u64) > limits.max_string {
+          log::warn!("dropped oversized NotificationRequested for view {id}");
+          return false;
+        }
       }
       true
     }
@@ -367,11 +419,14 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
     }
     Event::LoadState { id, .. }
     | Event::Crashed { id }
+    | Event::HistoryState { id, .. }
     | Event::PermissionRequested { id, .. }
-    | Event::MediaPlaybackState { id, .. } => {
-      // These carry no bounded payload, but every inbound event must still
-      // name a view this broker issued, so a hostile content process cannot
-      // forge events for ids it never received.
+    | Event::MediaPlaybackState { id, .. }
+    | Event::DialogDismissed { id, .. } => {
+      // These carry no bounded payload (HistoryState's flags are fixed-width
+      // bools), but every inbound event must still name a view this broker
+      // issued, so a hostile content process cannot forge events for ids it
+      // never received.
       if !known_views(*id) {
         log::warn!("dropped payload-free event for unknown view {id}");
         return false;

@@ -8,7 +8,8 @@
 #[allow(clippy::expect_used)]
 mod tests {
   use browser_protocol::{
-    Bounds, Command, Event, FrameHandle, InputEvent, LoadState, MediaAction, Permission, PlaybackState, ViewId,
+    Bounds, Command, ConsoleLevel, DialogKind, Event, FrameHandle, ImeCompositionState, ImeEvent, InputEvent,
+    LoadState, MediaAction, Permission, PlaybackState, ViewId,
   };
 
   /// Sizes crossing the boundary must be fixed-width, not pointer-width.
@@ -109,6 +110,15 @@ mod tests {
         url: "https://example.com/".to_string(),
         for_proxy: true,
       },
+      // The dialog decision pins `dialog_id`'s fixed width (a value beyond
+      // u32 range catches any narrowing) and an entry riding as optional
+      // text; the JSON spelling is pinned by `dialog_wire_format_is_pinned`.
+      Command::DialogDecision {
+        id: 1,
+        dialog_id: (u32::MAX as u64) + 1,
+        accepted: true,
+        text: Some("ada".to_string()),
+      },
     ];
     for cmd in cmds {
       let json = serde_json::to_string(&cmd).expect("serialize");
@@ -125,9 +135,36 @@ mod tests {
         id: 1,
         title: "Example".to_string(),
       },
-      Event::ImeUpdate {
+      // The IME context report carries no payload — only the view and the
+      // focus bit; composition text travels the other direction, as an
+      // input event (pinned below and by `input_event_json_shape_is_pinned`).
+      Event::ImeContext { id: 1, focused: true },
+      Event::ImeContext { id: 2, focused: false },
+      // Console output rides as content text; every level is pinned by
+      // `console_levels_all_round_trip`, one representative rides here.
+      Event::ConsoleMessage {
         id: 1,
-        text: "n".to_string(),
+        level: ConsoleLevel::Error,
+        text: "boom".to_string(),
+      },
+      // Both dialog notices ride as their own family; every kind and the
+      // full JSON spelling are pinned by `dialog_wire_format_is_pinned`.
+      Event::DialogRequested {
+        id: 1,
+        dialog_id: (u32::MAX as u64) + 1,
+        kind: DialogKind::Prompt,
+        message: "your name?".to_string(),
+        default_value: "ada".to_string(),
+      },
+      Event::DialogDismissed { id: 1, dialog_id: 2 },
+      // The notification notice rides as its own event; its full JSON
+      // spelling is pinned by `notification_json_shape_is_pinned`. The id
+      // beyond u32 range catches any narrowing of the per-view counter.
+      Event::NotificationRequested {
+        id: 1,
+        notification_id: (u32::MAX as u64) + 1,
+        title: "update available".to_string(),
+        body: "restart to finish".to_string(),
       },
       // FrameHandle's GpuTexture encoding is pinned by `driver_replies_
       // round_trip`; the SharedMemory variant rides here so the frame
@@ -226,6 +263,23 @@ mod tests {
         delta_y: -1.5,
         lines: true,
       },
+      // The IME family rides the same contract: every composition phase
+      // (a start's initial preedit is meaningfully empty), a direct commit,
+      // and a dismissal.
+      InputEvent::Ime(ImeEvent::Composition {
+        state: ImeCompositionState::Start,
+        text: String::new(),
+      }),
+      InputEvent::Ime(ImeEvent::Composition {
+        state: ImeCompositionState::Update,
+        text: "にほん".to_string(),
+      }),
+      InputEvent::Ime(ImeEvent::Composition {
+        state: ImeCompositionState::End,
+        text: "日本語".to_string(),
+      }),
+      InputEvent::Ime(ImeEvent::Commit("x".to_string())),
+      InputEvent::Ime(ImeEvent::Dismissed),
     ];
     for input in inputs {
       let json = serde_json::to_string(&input).expect("serialize");
@@ -336,12 +390,188 @@ mod tests {
     assert!(rx.recv().is_err(), "an abandoned request must be reported, not hung on");
   }
 
+  /// Every console level must cross the boundary as itself — a renamed or
+  /// collapsed level would change what shells present even though it still
+  /// round-tripped — and the JSON spelling is pinned: externally tagged
+  /// variant name, fixed field names, level as its variant name (this seam
+  /// applies no case remapping).
+  #[test]
+  fn console_levels_all_round_trip() {
+    let levels = [
+      ConsoleLevel::Log,
+      ConsoleLevel::Debug,
+      ConsoleLevel::Info,
+      ConsoleLevel::Warn,
+      ConsoleLevel::Error,
+      ConsoleLevel::Trace,
+      ConsoleLevel::Dir,
+      ConsoleLevel::Table,
+    ];
+    for level in levels {
+      let ev = Event::ConsoleMessage {
+        id: 1,
+        level,
+        text: "boom".to_string(),
+      };
+      let json = serde_json::to_string(&ev).expect("serialize");
+      let back: Event = serde_json::from_str(&json).expect("deserialize");
+      assert_eq!(format!("{back:?}"), format!("{ev:?}"));
+    }
+
+    let ev = Event::ConsoleMessage {
+      id: 7,
+      level: ConsoleLevel::Warn,
+      text: "careful".to_string(),
+    };
+    let value: serde_json::Value = serde_json::to_value(&ev).expect("serialize");
+    assert_eq!(value["ConsoleMessage"]["id"].as_u64(), Some(7));
+    assert_eq!(value["ConsoleMessage"]["level"].as_str(), Some("Warn"));
+    assert_eq!(value["ConsoleMessage"]["text"].as_str(), Some("careful"));
+  }
+
+  /// Every dialog kind must cross the boundary as itself, and the JSON
+  /// spelling of the whole dialog family is pinned: externally tagged
+  /// variant names, fixed field names, `dialog_id` as a plain u64 (a value
+  /// beyond u32 range catches any narrowing), and the prompt entry riding
+  /// verbatim — including the empty string, which is an answer, not an
+  /// absence.
+  #[test]
+  fn dialog_wire_format_is_pinned() {
+    let kinds = [DialogKind::Alert, DialogKind::Confirm, DialogKind::Prompt];
+    for kind in kinds {
+      let ev = Event::DialogRequested {
+        id: 3,
+        dialog_id: (u32::MAX as u64) + 1,
+        kind,
+        message: "leave?".to_string(),
+        default_value: String::new(),
+      };
+      let json = serde_json::to_string(&ev).expect("serialize");
+      let back: Event = serde_json::from_str(&json).expect("deserialize");
+      assert_eq!(format!("{back:?}"), format!("{ev:?}"));
+
+      let value: serde_json::Value = serde_json::to_value(&ev).expect("serialize");
+      let expected = match kind {
+        DialogKind::Alert => "Alert",
+        DialogKind::Confirm => "Confirm",
+        DialogKind::Prompt => "Prompt",
+      };
+      assert_eq!(value["DialogRequested"]["kind"].as_str(), Some(expected));
+    }
+
+    let ev = Event::DialogRequested {
+      id: 3,
+      dialog_id: (u32::MAX as u64) + 1,
+      kind: DialogKind::Prompt,
+      message: "your name?".to_string(),
+      default_value: "ada".to_string(),
+    };
+    let value: serde_json::Value = serde_json::to_value(&ev).expect("serialize");
+    assert_eq!(value["DialogRequested"]["id"].as_u64(), Some(3));
+    assert_eq!(
+      value["DialogRequested"]["dialog_id"].as_u64(),
+      Some((u32::MAX as u64) + 1)
+    );
+    assert_eq!(value["DialogRequested"]["kind"].as_str(), Some("Prompt"));
+    assert_eq!(value["DialogRequested"]["message"].as_str(), Some("your name?"));
+    assert_eq!(value["DialogRequested"]["default_value"].as_str(), Some("ada"));
+
+    // The dismissal notice is payload-free: the engine's drop semantics
+    // already resolved the dialog, so only its identity rides.
+    let ev = Event::DialogDismissed {
+      id: 3,
+      dialog_id: (u32::MAX as u64) + 1,
+    };
+    let value: serde_json::Value = serde_json::to_value(&ev).expect("serialize");
+    assert_eq!(value["DialogDismissed"]["id"].as_u64(), Some(3));
+    assert_eq!(
+      value["DialogDismissed"]["dialog_id"].as_u64(),
+      Some((u32::MAX as u64) + 1)
+    );
+    let fields = value["DialogDismissed"].as_object().expect("dismissal is an object");
+    assert_eq!(fields.len(), 2, "the dismissal notice carries no payload");
+
+    // The decision command: `text` is null when no entry rides and the
+    // entry verbatim otherwise — an empty entry must not collapse into a
+    // missing one.
+    let cmd = Command::DialogDecision {
+      id: 3,
+      dialog_id: (u32::MAX as u64) + 1,
+      accepted: true,
+      text: None,
+    };
+    let value: serde_json::Value = serde_json::to_value(&cmd).expect("serialize");
+    assert_eq!(value["DialogDecision"]["id"].as_u64(), Some(3));
+    assert_eq!(
+      value["DialogDecision"]["dialog_id"].as_u64(),
+      Some((u32::MAX as u64) + 1)
+    );
+    assert_eq!(value["DialogDecision"]["accepted"].as_bool(), Some(true));
+    assert!(value["DialogDecision"]["text"].is_null(), "no entry rides as null");
+
+    let cmd = Command::DialogDecision {
+      id: 3,
+      dialog_id: 9,
+      accepted: false,
+      text: Some(String::new()),
+    };
+    let value: serde_json::Value = serde_json::to_value(&cmd).expect("serialize");
+    assert_eq!(value["DialogDecision"]["accepted"].as_bool(), Some(false));
+    assert_eq!(
+      value["DialogDecision"]["text"].as_str(),
+      Some(""),
+      "an empty entry stays distinct from null"
+    );
+  }
+
+  /// The notification notice pins its variant name, fixed field names,
+  /// `notification_id` as a plain u64 (a value beyond u32 range catches any
+  /// narrowing), and the title and body riding verbatim — including an
+  /// empty body, which is legitimate content, not an absence.
+  #[test]
+  fn notification_json_shape_is_pinned() {
+    let ev = Event::NotificationRequested {
+      id: 3,
+      notification_id: (u32::MAX as u64) + 1,
+      title: "update available".to_string(),
+      body: "restart to finish".to_string(),
+    };
+    let json = serde_json::to_string(&ev).expect("serialize");
+    let back: Event = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(format!("{back:?}"), format!("{ev:?}"));
+
+    let value: serde_json::Value = serde_json::to_value(&ev).expect("serialize");
+    assert_eq!(value["NotificationRequested"]["id"].as_u64(), Some(3));
+    assert_eq!(
+      value["NotificationRequested"]["notification_id"].as_u64(),
+      Some((u32::MAX as u64) + 1)
+    );
+    assert_eq!(
+      value["NotificationRequested"]["title"].as_str(),
+      Some("update available")
+    );
+    assert_eq!(
+      value["NotificationRequested"]["body"].as_str(),
+      Some("restart to finish")
+    );
+
+    // An empty body rides verbatim: it must not collapse into a missing
+    // field or a different encoding.
+    let ev = Event::NotificationRequested {
+      id: 3,
+      notification_id: 1,
+      title: "title only".to_string(),
+      body: String::new(),
+    };
+    let value: serde_json::Value = serde_json::to_value(&ev).expect("serialize");
+    assert_eq!(value["NotificationRequested"]["body"].as_str(), Some(""));
+  }
+
   /// All permission variants must serialize distinctly.
   #[test]
   fn permission_variants_are_distinct() {
     let all = [
       Permission::Geolocation,
-      Permission::ClipboardRead,
       Permission::Camera,
       Permission::Microphone,
       Permission::Notifications,
@@ -406,5 +636,44 @@ mod tests {
     assert_eq!(value["Scroll"]["delta_x"].as_f64(), Some(0.5));
     assert_eq!(value["Scroll"]["delta_y"].as_f64(), Some(-1.5));
     assert_eq!(value["Scroll"]["lines"].as_bool(), Some(true));
+
+    // The IME family: externally tagged like every other variant, with the
+    // composition state spelled as its variant name and the commit's text
+    // as the newtype's payload; a dismissal carries nothing.
+    for (state, expected) in [
+      (ImeCompositionState::Start, "Start"),
+      (ImeCompositionState::Update, "Update"),
+      (ImeCompositionState::End, "End"),
+    ] {
+      let composition = InputEvent::Ime(ImeEvent::Composition {
+        state,
+        text: String::new(),
+      });
+      let value: serde_json::Value = serde_json::to_value(&composition).expect("serialize");
+      assert_eq!(value["Ime"]["Composition"]["state"].as_str(), Some(expected));
+      assert_eq!(value["Ime"]["Composition"]["text"].as_str(), Some(""));
+    }
+    let commit = InputEvent::Ime(ImeEvent::Commit("x".to_string()));
+    let value: serde_json::Value = serde_json::to_value(&commit).expect("serialize");
+    assert_eq!(value["Ime"]["Commit"].as_str(), Some("x"));
+    let dismissed = InputEvent::Ime(ImeEvent::Dismissed);
+    let value: serde_json::Value = serde_json::to_value(&dismissed).expect("serialize");
+    assert_eq!(value["Ime"]["Dismissed"], serde_json::Value::Null);
+  }
+
+  /// The IME context report pins its field spellings too: a renamed field
+  /// would round-trip fine yet break every peer on the other side, and the
+  /// focus bit must stay a plain boolean on both sides.
+  #[test]
+  fn ime_context_json_shape_is_pinned() {
+    let focused = Event::ImeContext { id: 7, focused: true };
+    let value: serde_json::Value = serde_json::to_value(&focused).expect("serialize");
+    assert_eq!(value["ImeContext"]["id"].as_u64(), Some(7));
+    assert_eq!(value["ImeContext"]["focused"].as_bool(), Some(true));
+
+    let blurred = Event::ImeContext { id: 8, focused: false };
+    let value: serde_json::Value = serde_json::to_value(&blurred).expect("serialize");
+    assert_eq!(value["ImeContext"]["id"].as_u64(), Some(8));
+    assert_eq!(value["ImeContext"]["focused"].as_bool(), Some(false));
   }
 }

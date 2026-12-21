@@ -151,6 +151,26 @@ fn theme_preference_follows_session_config() {
   drop(events_tx);
 }
 
+/// The keep-alive seam (ledger EG-09): a dropped engine sender latches,
+/// and stays latched.
+#[test]
+fn engine_running_tracks_the_engine_channel() {
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (command_tx, _command_rx) = crossbeam_channel::unbounded();
+  let mut shell = Shell::with_channels(BrowserState::default(), command_tx, events_rx);
+  // A live channel: pumping changes nothing, and the shell stays running.
+  assert!(shell.engine_running());
+  shell.pump_events();
+  assert!(shell.engine_running());
+  // The engine side goes away: one pump observes the disconnect...
+  drop(events_tx);
+  shell.pump_events();
+  assert!(!shell.engine_running());
+  // ...and the latch holds: later pumps do not revive it.
+  shell.pump_events();
+  assert!(!shell.engine_running());
+}
+
 /// Valid events for a known tab update state.
 #[test]
 fn valid_events_update_known_tabs() {
@@ -200,6 +220,135 @@ fn media_events_accumulate_into_tab_state() {
   assert_eq!(media.playback, browser_protocol::PlaybackState::Paused);
 }
 
+/// Console messages record into the tab's bounded ring in arrival order:
+/// the windowed UI has no console surface yet, but broker state still
+/// tracks what pages printed (the record outlives navigations — pinned in
+/// browser-core).
+#[test]
+fn console_messages_accumulate_into_tab_state() {
+  let id = 0;
+  let (mut shell, _from_shell) = shell_with_events(vec![
+    browser_protocol::Event::ConsoleMessage {
+      id,
+      level: browser_protocol::ConsoleLevel::Warn,
+      text: "careful".into(),
+    },
+    browser_protocol::Event::ConsoleMessage {
+      id,
+      level: browser_protocol::ConsoleLevel::Error,
+      text: "boom".into(),
+    },
+  ]);
+  shell.pump_events();
+  let tab = shell.state.tab(id).expect("tab");
+  assert_eq!(
+    tab.console.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+    vec!["careful", "boom"]
+  );
+  assert_eq!(tab.console[0].level, browser_protocol::ConsoleLevel::Warn);
+  assert_eq!(tab.console[1].level, browser_protocol::ConsoleLevel::Error);
+}
+
+/// Notifications are display-only UI: they land in the shell's read cache,
+/// newest wins per view (a page minting them in a loop replaces the toast
+/// rather than stacking unbounded UI), and broker state holds no record.
+#[test]
+fn notifications_keep_the_latest_per_view() {
+  let (mut shell, _from_shell) = shell_with_events(vec![
+    browser_protocol::Event::NotificationRequested {
+      id: 0,
+      notification_id: 1,
+      title: "first".into(),
+      body: "body one".into(),
+    },
+    browser_protocol::Event::NotificationRequested {
+      id: 0,
+      notification_id: 2,
+      title: "second".into(),
+      body: String::new(),
+    },
+  ]);
+  shell.pump_events();
+  let held = shell.notification(0).expect("the latest notice is held");
+  assert_eq!(held.0, 2, "newest wins per view");
+  assert_eq!(held.1, "second");
+  // An empty body is legitimate content and rides verbatim.
+  assert_eq!(held.2, "");
+}
+
+/// A dismissal clears the notice only when its id is still the one held: a
+/// close button drawn for an older notice cannot clear a newer one that
+/// arrived in between, and dismissing nothing is a no-op.
+#[test]
+fn dismiss_notification_refuses_stale_ids() {
+  let (mut shell, _from_shell) = shell_with_events(vec![browser_protocol::Event::NotificationRequested {
+    id: 0,
+    notification_id: 5,
+    title: "notice".into(),
+    body: "body".into(),
+  }]);
+  shell.pump_events();
+  // A stale id changes nothing.
+  assert!(!shell.dismiss_notification(0, 4));
+  assert!(shell.notification(0).is_some());
+  // An unknown view changes nothing.
+  assert!(!shell.dismiss_notification(9_999, 5));
+  // The held id clears it.
+  assert!(shell.dismiss_notification(0, 5));
+  assert!(shell.notification(0).is_none());
+  // A second dismissal of the same id finds nothing.
+  assert!(!shell.dismiss_notification(0, 5));
+}
+
+/// Notification edge cases die in validation — unknown view and oversized
+/// payload alike — so the cache never sees them.
+#[test]
+fn hostile_notifications_never_reach_the_cache() {
+  let oversized = "x".repeat((browser_sandbox::LIMITS.max_string + 1) as usize);
+  let (mut shell, _from_shell) = shell_with_events(vec![
+    browser_protocol::Event::NotificationRequested {
+      id: 9_999,
+      notification_id: 1,
+      title: "orphan".into(),
+      body: String::new(),
+    },
+    browser_protocol::Event::NotificationRequested {
+      id: 0,
+      notification_id: 2,
+      title: oversized.clone(),
+      body: String::new(),
+    },
+    browser_protocol::Event::NotificationRequested {
+      id: 0,
+      notification_id: 3,
+      title: String::new(),
+      body: oversized,
+    },
+  ]);
+  shell.pump_events();
+  assert!(shell.notification(0).is_none());
+}
+
+/// Closing a tab prunes its notification cache with the rest of the
+/// per-tab read caches, and the engine hears about the close.
+#[test]
+fn close_tab_prunes_the_notification_cache() {
+  let (mut shell, from_shell) = shell_with_events(vec![browser_protocol::Event::NotificationRequested {
+    id: 0,
+    notification_id: 1,
+    title: "notice".into(),
+    body: "body".into(),
+  }]);
+  shell.pump_events();
+  assert!(shell.notification(0).is_some());
+  shell.close_tab(0);
+  assert!(shell.notification(0).is_none());
+  match from_shell.try_recv().expect("the close command") {
+    Command::CloseView { id } => assert_eq!(id, 0),
+    other => panic!("unexpected command: {other:?}"),
+  }
+}
+
 /// Hostile events are dropped without touching state or crashing.
 #[test]
 fn hostile_events_are_dropped() {
@@ -210,9 +359,9 @@ fn hostile_events_are_dropped() {
       url: "https://evil.example".into(),
     },
     // Oversized payload for a known tab, under strict validation.
-    browser_protocol::Event::ImeUpdate {
+    browser_protocol::Event::UrlChanged {
       id: 0,
-      text: "x".repeat((browser_sandbox::LIMITS.max_string + 1) as usize),
+      url: "x".repeat((browser_sandbox::LIMITS.max_string + 1) as usize),
     },
   ]);
   shell.pump_events();
@@ -981,6 +1130,157 @@ fn unbrokered_permission_requests_grant_and_notify_immediately() {
     }
     other => panic!("unexpected command: {other:?}"),
   }
+}
+
+/// Dialog requests are recorded on the tab in arrival order, with the
+/// engine-assigned ids and the content text intact for the prompt to
+/// render. A request naming an unknown view dies in validation — the
+/// boundary that stops content impersonating a tab it was not given — so it
+/// is held nowhere.
+#[test]
+fn dialog_requests_are_recorded_on_the_tab() {
+  let (mut shell, _from_shell) = shell_with_events(vec![
+    browser_protocol::Event::DialogRequested {
+      id: 0,
+      dialog_id: 7,
+      kind: browser_protocol::DialogKind::Alert,
+      message: "hello".into(),
+      default_value: String::new(),
+    },
+    browser_protocol::Event::DialogRequested {
+      id: 9_999,
+      dialog_id: 1,
+      kind: browser_protocol::DialogKind::Confirm,
+      message: "orphan".into(),
+      default_value: String::new(),
+    },
+    browser_protocol::Event::DialogRequested {
+      id: 0,
+      dialog_id: 8,
+      kind: browser_protocol::DialogKind::Prompt,
+      message: "your name?".into(),
+      default_value: "ada".into(),
+    },
+  ]);
+  shell.pump_events();
+  let held = shell.pending_dialogs(0);
+  assert_eq!(held.len(), 2, "arrival order is preserved; the orphan is dropped");
+  assert_eq!(held[0].dialog_id, 7);
+  assert_eq!(held[0].kind, browser_protocol::DialogKind::Alert);
+  assert_eq!(held[0].message, "hello");
+  assert_eq!(held[1].dialog_id, 8);
+  assert_eq!(held[1].default_value, "ada");
+}
+
+/// A decision rides the wire only when it is valid for the dialog's kind and
+/// its text is bounded; every refusal leaves the record held (the page stays
+/// blocked, correctly, until a correctable answer arrives). Stale ids and
+/// unknown tabs change nothing. The thin wiring is deliberately repeated per
+/// shell, so this crate pins its own copy of the mechanics; the kind rule's
+/// branch table lives with `browser_protocol`.
+#[test]
+fn dialog_decisions_ride_the_wire_only_when_valid() {
+  let (mut shell, from_shell) = shell_with_events(vec![
+    browser_protocol::Event::DialogRequested {
+      id: 0,
+      dialog_id: 1,
+      kind: browser_protocol::DialogKind::Alert,
+      message: "a".into(),
+      default_value: String::new(),
+    },
+    browser_protocol::Event::DialogRequested {
+      id: 0,
+      dialog_id: 2,
+      kind: browser_protocol::DialogKind::Confirm,
+      message: "b".into(),
+      default_value: String::new(),
+    },
+    browser_protocol::Event::DialogRequested {
+      id: 0,
+      dialog_id: 3,
+      kind: browser_protocol::DialogKind::Prompt,
+      message: "c".into(),
+      default_value: String::new(),
+    },
+  ]);
+  shell.pump_events();
+
+  // An alert acknowledges: accepted, no text.
+  assert!(shell.resolve_dialog(0, 1, true, None));
+  match from_shell.recv().expect("decision command") {
+    Command::DialogDecision {
+      id,
+      dialog_id,
+      accepted,
+      text,
+    } => {
+      assert_eq!((id, dialog_id), (0, 1));
+      assert!(accepted);
+      assert_eq!(text, None);
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // The spent id is stale: nothing held under it, nothing sent.
+  assert!(!shell.resolve_dialog(0, 1, true, None));
+  assert!(from_shell.try_recv().is_err(), "a stale decision sends nothing");
+
+  // A prompt accept without text is refused — fail-closed, never fabricated
+  // — and the dialog stays held; over-long text is refused rather than
+  // clamped. Both leave the wire untouched.
+  assert!(!shell.resolve_dialog(0, 3, true, None));
+  let long = "x".repeat(browser_protocol::MAX_PROMPT_TEXT_LEN + 1);
+  assert!(!shell.resolve_dialog(0, 3, true, Some(long)));
+  assert!(from_shell.try_recv().is_err(), "a refusal sends nothing");
+  assert_eq!(
+    shell.pending_dialogs(0).len(),
+    2,
+    "the confirm and prompt are still held"
+  );
+
+  // The bounded entry rides the wire verbatim.
+  assert!(shell.resolve_dialog(0, 3, true, Some("ada".into())));
+  match from_shell.recv().expect("decision command") {
+    Command::DialogDecision {
+      id,
+      dialog_id,
+      accepted,
+      text,
+    } => {
+      assert_eq!((id, dialog_id), (0, 3));
+      assert!(accepted);
+      assert_eq!(text.as_deref(), Some("ada"));
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // An unknown tab holds nothing to decide.
+  assert!(!shell.resolve_dialog(9_999, 1, true, None));
+  assert!(from_shell.try_recv().is_err(), "an unknown tab sends nothing");
+}
+
+/// The dismissal notice forgets the record without touching the wire: the
+/// engine's drop semantics already resolved the dialog (alert →
+/// acknowledged, confirm/prompt → cancelled), so there is nothing left to
+/// answer. A late decision for the forgotten id finds nothing held.
+#[test]
+fn dialog_dismissal_forgets_the_record_without_a_command() {
+  let (mut shell, from_shell) = shell_with_events(vec![
+    browser_protocol::Event::DialogRequested {
+      id: 0,
+      dialog_id: 5,
+      kind: browser_protocol::DialogKind::Confirm,
+      message: "sure?".into(),
+      default_value: String::new(),
+    },
+    browser_protocol::Event::DialogDismissed { id: 0, dialog_id: 5 },
+  ]);
+  shell.pump_events();
+  assert!(shell.pending_dialogs(0).is_empty());
+  assert!(from_shell.try_recv().is_err(), "a dismissal carries no decision");
+  // A late decision for the dismissed id is stale.
+  assert!(!shell.resolve_dialog(0, 5, true, None));
+  assert!(from_shell.try_recv().is_err());
 }
 
 /// Input reaches the engine for known tabs only: an event for a tab that

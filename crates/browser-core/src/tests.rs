@@ -11,6 +11,18 @@ fn grants_are_idempotent_and_scoped_per_tab() {
   assert!(!state.has_permission(b, &Permission::Geolocation));
 }
 
+/// New tabs start with no history steps — the safe rest state the
+/// back/forward controls disable on; availability arrives from the engine
+/// via `Event::HistoryState`.
+#[test]
+fn new_tabs_start_without_history_steps() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+  let tab = state.tab(id).expect("tab exists");
+  assert!(!tab.can_go_back);
+  assert!(!tab.can_go_forward);
+}
+
 #[test]
 fn cannot_grant_to_an_unknown_tab() {
   let mut state = BrowserState::default();
@@ -407,6 +419,77 @@ fn media_state_defaults_to_the_w3c_none() {
   assert_eq!(media.playback, PlaybackState::None);
 }
 
+/// A fresh tab has no console output yet: the ring starts empty.
+#[test]
+fn new_tabs_start_without_console_output() {
+  let mut state = BrowserState::default();
+  let a = state.new_tab("https://a.example".into());
+  assert!(state.tab(a).expect("tab present").console.is_empty());
+}
+
+/// Console messages record in arrival order on their own tab: two tabs
+/// never see each other's output, and the ring outlives navigations — the
+/// browser-console "preserve log" semantics, pinned deliberately.
+#[test]
+fn console_messages_record_in_order_and_stay_per_tab() {
+  let mut state = BrowserState::default();
+  let a = state.new_tab("https://a.example".into());
+  let b = state.new_tab("https://b.example".into());
+
+  assert!(state.apply_console_message(a, ConsoleLevel::Log, "a first".into()));
+  assert!(state.apply_console_message(b, ConsoleLevel::Error, "b boom".into()));
+  assert!(state.apply_console_message(a, ConsoleLevel::Warn, "a second".into()));
+
+  let a_tab = state.tab(a).expect("tab present");
+  assert_eq!(
+    a_tab.console.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+    vec!["a first", "a second"]
+  );
+  assert_eq!(a_tab.console[0].level, ConsoleLevel::Log);
+  assert_eq!(a_tab.console[1].level, ConsoleLevel::Warn);
+
+  let b_tab = state.tab(b).expect("tab present");
+  assert_eq!(b_tab.console.len(), 1);
+  assert_eq!(b_tab.console[0].text, "b boom");
+
+  // Navigations do not clear the ring: the tab's output outlives its pages.
+  state.apply_load_state(a, LoadState::Started);
+  assert_eq!(state.tab(a).expect("tab present").console.len(), 2);
+}
+
+/// The ring is bounded by count: filling exactly [`MAX_CONSOLE_MESSAGES`]
+/// keeps every entry (the cap is inclusive), one more evicts the oldest —
+/// a page printing in a loop cannot grow broker memory without limit.
+#[test]
+fn console_ring_evicts_oldest_past_the_cap() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+
+  // Fill to exactly the cap: nothing is evicted yet.
+  for i in 0..MAX_CONSOLE_MESSAGES {
+    assert!(state.apply_console_message(id, ConsoleLevel::Log, format!("msg {i}")));
+  }
+  let tab = state.tab(id).expect("tab present");
+  assert_eq!(tab.console.len(), MAX_CONSOLE_MESSAGES);
+  assert_eq!(tab.console.front().expect("ring non-empty").text, "msg 0");
+
+  // One past the cap: the oldest entry is evicted and the length holds.
+  assert!(state.apply_console_message(id, ConsoleLevel::Log, "one more".into()));
+  let tab = state.tab(id).expect("tab present");
+  assert_eq!(tab.console.len(), MAX_CONSOLE_MESSAGES);
+  assert_eq!(tab.console.front().expect("ring non-empty").text, "msg 1");
+  assert_eq!(tab.console.back().expect("ring non-empty").text, "one more");
+}
+
+/// Console messages for a tab the broker never issued are a structural
+/// rejection (a closed tab, or a caller that skipped validation): nothing
+/// is recorded, like every other apply method.
+#[test]
+fn console_messages_for_unknown_tabs_are_dropped() {
+  let mut state = BrowserState::default();
+  assert!(!state.apply_console_message(9_999, ConsoleLevel::Error, "orphan".into()));
+}
+
 /// The two read views are disjoint filters over one record set: a pending
 /// request is not held, and a grant is not pending.
 #[test]
@@ -555,4 +638,165 @@ fn closing_a_tab_drops_its_pending_authentications() {
   state.request_authentication(id, "https://a.example/secret".into(), false);
   state.close_tab(id);
   assert_eq!(state.pending_authentications(id).count(), 0);
+}
+
+/// A new tab holds no dialogs: the prompt queue starts empty.
+#[test]
+fn new_tabs_start_without_dialogs() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+  assert_eq!(state.pending_dialogs(id).count(), 0);
+}
+
+/// Dialog records are appended in arrival order and never deduped — unlike
+/// authentications, every invocation is its own dialog even with identical
+/// text — and held state is tab-scoped.
+#[test]
+fn dialogs_record_in_arrival_order_and_stay_per_tab() {
+  let mut state = BrowserState::default();
+  let a = state.new_tab("https://a.example".into());
+  let b = state.new_tab("https://b.example".into());
+
+  assert!(state.request_dialog(a, 1, DialogKind::Alert, "same".into(), String::new()));
+  // Identical message, different invocation: a second live record.
+  assert!(state.request_dialog(a, 2, DialogKind::Confirm, "same".into(), String::new()));
+  assert!(state.request_dialog(b, 1, DialogKind::Prompt, "b".into(), "pre".into()));
+
+  let a_pending: Vec<_> = state.pending_dialogs(a).collect();
+  assert_eq!(a_pending.len(), 2);
+  assert_eq!(a_pending[0].dialog_id, 1);
+  assert_eq!(a_pending[0].kind, DialogKind::Alert);
+  assert_eq!(a_pending[1].dialog_id, 2);
+  assert_eq!(a_pending[1].kind, DialogKind::Confirm);
+
+  let b_pending: Vec<_> = state.pending_dialogs(b).collect();
+  assert_eq!(b_pending.len(), 1);
+  assert_eq!(b_pending[0].message, "b");
+  assert_eq!(b_pending[0].default_value, "pre");
+}
+
+/// Content cannot mint held dialogs by naming a view it was not given.
+#[test]
+fn dialog_requests_for_unknown_tabs_are_refused() {
+  let mut state = BrowserState::default();
+  assert!(!state.request_dialog(404, 1, DialogKind::Alert, "orphan".into(), String::new()));
+  assert_eq!(state.pending_dialogs(404).count(), 0);
+}
+
+/// Resolving returns the record and removes it — there is no post-answer
+/// state — while a stale id or unknown view reports `None` without
+/// touching anything.
+#[test]
+fn resolving_a_dialog_removes_it_and_stale_ids_are_none() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+  state.request_dialog(id, 1, DialogKind::Alert, "one".into(), String::new());
+  state.request_dialog(id, 2, DialogKind::Prompt, "two".into(), "pre".into());
+
+  let resolved = state.resolve_dialog(id, 2).expect("live dialog");
+  assert_eq!(resolved.dialog_id, 2);
+  assert_eq!(resolved.kind, DialogKind::Prompt);
+  assert_eq!(resolved.default_value, "pre");
+  // Only the answered one is gone; the other survives.
+  let remaining: Vec<_> = state.pending_dialogs(id).collect();
+  assert_eq!(remaining.len(), 1);
+  assert_eq!(remaining[0].dialog_id, 1);
+
+  // A second answer for the same id is stale.
+  assert!(state.resolve_dialog(id, 2).is_none());
+  // Answering the last one empties the tab's entry.
+  assert!(state.resolve_dialog(id, 1).is_some());
+  assert_eq!(state.pending_dialogs(id).count(), 0);
+  // Nothing was ever held for an unknown view.
+  assert!(state.resolve_dialog(404, 1).is_none());
+}
+
+/// Dialogs resolve per tab: answering one tab's dialog does not touch
+/// another tab's, even at the same id.
+#[test]
+fn resolving_one_tabs_dialog_does_not_touch_another() {
+  let mut state = BrowserState::default();
+  let a = state.new_tab("https://a.example".into());
+  let b = state.new_tab("https://b.example".into());
+  state.request_dialog(a, 1, DialogKind::Alert, "a".into(), String::new());
+  state.request_dialog(b, 1, DialogKind::Alert, "b".into(), String::new());
+
+  assert!(state.resolve_dialog(a, 1).is_some());
+  assert_eq!(state.pending_dialogs(a).count(), 0);
+  assert_eq!(state.pending_dialogs(b).count(), 1);
+}
+
+/// Closing a tab drops its held dialogs with it — the same cleanup
+/// permissions and authentications get: a decision for a dead tab's dialog
+/// is stale.
+#[test]
+fn closing_a_tab_drops_its_pending_dialogs() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+  state.request_dialog(id, 1, DialogKind::Alert, "one".into(), String::new());
+  state.close_tab(id);
+  assert_eq!(state.pending_dialogs(id).count(), 0);
+}
+
+/// A new tab has no focused editable element: the input method is offered
+/// only after the engine reports focus.
+#[test]
+fn new_tabs_start_without_ime_focus() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+  assert!(!state.ime_focused(id));
+}
+
+/// The focus record is a per-tab boolean that flips both ways: the engine
+/// announces transitions (shown → focused, hidden → blurred), and repeats of
+/// the same state are harmless.
+#[test]
+fn ime_focus_flips_both_ways_and_repeat_is_harmless() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+
+  assert!(state.set_ime_focused(id, true));
+  assert!(state.ime_focused(id));
+  // Repeats of the same state are accepted and change nothing.
+  assert!(state.set_ime_focused(id, true));
+  assert!(state.ime_focused(id));
+
+  assert!(state.set_ime_focused(id, false));
+  assert!(!state.ime_focused(id));
+  assert!(state.set_ime_focused(id, false));
+  assert!(!state.ime_focused(id));
+}
+
+/// Focus is tab-scoped: one tab's editable element does not offer the input
+/// method for another.
+#[test]
+fn ime_focus_is_scoped_per_tab() {
+  let mut state = BrowserState::default();
+  let a = state.new_tab("https://a.example".into());
+  let b = state.new_tab("https://b.example".into());
+
+  assert!(state.set_ime_focused(a, true));
+  assert!(state.ime_focused(a));
+  assert!(!state.ime_focused(b));
+}
+
+/// Content cannot mint focus state by naming a view it was not given — the
+/// same structural rejection the held-state methods apply.
+#[test]
+fn ime_focus_for_unknown_tabs_is_refused() {
+  let mut state = BrowserState::default();
+  assert!(!state.set_ime_focused(404, true));
+  assert!(!state.set_ime_focused(404, false));
+  assert!(!state.ime_focused(404));
+}
+
+/// Closing a tab drops its focus record: a dead view has no input method to
+/// offer, and the record must not outlive the tab.
+#[test]
+fn closing_a_tab_drops_its_ime_focus() {
+  let mut state = BrowserState::default();
+  let id = state.new_tab("https://a.example".into());
+  assert!(state.set_ime_focused(id, true));
+  state.close_tab(id);
+  assert!(!state.ime_focused(id));
 }

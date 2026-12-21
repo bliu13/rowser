@@ -1,6 +1,6 @@
 use super::*;
 use browser_config::FeatureConfig;
-use browser_protocol::{FrameHandle, LoadState, Permission, PlaybackState, Request};
+use browser_protocol::{ConsoleLevel, DialogKind, FrameHandle, LoadState, Permission, PlaybackState, Request};
 
 #[test]
 fn rejects_events_for_unknown_views() {
@@ -75,6 +75,21 @@ fn load_state_roundtrip() {
     state: LoadState::Complete,
   };
   assert!(validate_event(&ev, |_| true));
+}
+
+/// Availability flags ride a payload-free event: known views pass in every
+/// combination, unknown views die like any other forged event.
+#[test]
+fn history_state_roundtrip() {
+  for (can_go_back, can_go_forward) in [(false, false), (true, false), (false, true), (true, true)] {
+    let ev = Event::HistoryState {
+      id: 1,
+      can_go_back,
+      can_go_forward,
+    };
+    assert!(validate_event(&ev, |_| true));
+    assert!(!validate_event(&ev, |id| id != 1));
+  }
 }
 
 fn oversized_url(id: browser_protocol::ViewId) -> Event {
@@ -159,14 +174,171 @@ fn gpu_texture_stride_is_bounded() {
 }
 
 #[test]
-fn ime_text_is_bounded_and_view_scoped() {
-  let ev = |text: String| Event::ImeUpdate { id: 1, text };
-  assert!(validate_event(&ev("ok".into()), |_| true));
+fn ime_context_is_view_scoped() {
+  // The context report carries only a bool — the view check is the whole
+  // gate. Composition text travels the other direction (shell → engine,
+  // as an input event), so this event path has no string to bound.
+  let ev = |focused: bool| Event::ImeContext { id: 1, focused };
+  assert!(validate_event(&ev(true), |_| true));
+  assert!(validate_event(&ev(false), |_| true));
+  assert!(!validate_event(&ev(true), |_| false));
+}
+
+/// Console text is content-supplied: bounded by the same
+/// ceiling and scoped to known views. A page printing in a loop can produce
+/// console output at any size, so this check is what keeps the broker's
+/// memory bounded; the level rides as a fixed-shape enum and needs no bound.
+#[test]
+fn console_message_is_bounded_and_view_scoped() {
+  let ev = |text: String| Event::ConsoleMessage {
+    id: 1,
+    level: ConsoleLevel::Error,
+    text,
+  };
+  assert!(validate_event(&ev("boom".into()), |_| true));
   assert!(!validate_event(
     &ev("x".repeat((LIMITS.max_string + 1) as usize)),
     |_| true
   ));
-  assert!(!validate_event(&ev("ok".into()), |_| false));
+  // Unknown view is rejected regardless of an otherwise valid payload.
+  assert!(!validate_event(&ev("boom".into()), |_| false));
+}
+
+/// The console text ceiling follows strict validation like every other
+/// string ceiling: relaxed mode lets the oversized form through — but the
+/// unknown-view check survives relaxation in both modes.
+#[test]
+fn console_text_ceiling_follows_strict_validation() {
+  let ev = Event::ConsoleMessage {
+    id: 1,
+    level: ConsoleLevel::Warn,
+    text: "x".repeat((LIMITS.max_string + 1) as usize),
+  };
+  let config = FeatureConfig::with_defaults();
+  assert!(!validate_event_configured(&ev, &config, |_| true));
+
+  let mut relaxed = FeatureConfig::with_defaults();
+  assert!(relaxed.set(STRICT_VALIDATION_KEY, false));
+  assert!(validate_event_configured(&ev, &relaxed, |_| true));
+  assert!(!validate_event_configured(&ev, &relaxed, |_| false));
+}
+
+/// A held dialog's message and default value are both content-supplied and
+/// ride the same string ceiling; one oversized field sinks the whole event.
+/// Dialogs are rare per page but a hostile page can raise them in a loop,
+/// so this is what keeps the broker's memory bounded.
+#[test]
+fn dialog_requested_is_bounded_and_view_scoped() {
+  let ev = |message: String, default_value: String| Event::DialogRequested {
+    id: 1,
+    dialog_id: 1,
+    kind: DialogKind::Prompt,
+    message,
+    default_value,
+  };
+  assert!(validate_event(&ev("hi".into(), "".into()), |_| true));
+  // Unknown view is rejected regardless of an otherwise valid payload.
+  assert!(!validate_event(&ev("hi".into(), "".into()), |_| false));
+
+  let oversized = "x".repeat((LIMITS.max_string + 1) as usize);
+  // Each field on its own sinks the event...
+  assert!(!validate_event(&ev(oversized.clone(), "".into()), |_| true));
+  assert!(!validate_event(&ev("".into(), oversized), |_| true));
+  // ...including when both are oversized at once.
+  assert!(!validate_event(
+    &ev(
+      "x".repeat((LIMITS.max_string + 1) as usize),
+      "x".repeat((LIMITS.max_string + 1) as usize)
+    ),
+    |_| true
+  ));
+}
+
+/// The dialog string ceiling follows strict validation like every other
+/// string ceiling: relaxed mode lets the oversized form through — but the
+/// unknown-view check survives relaxation in both modes.
+#[test]
+fn dialog_text_ceiling_follows_strict_validation() {
+  let ev = Event::DialogRequested {
+    id: 1,
+    dialog_id: 7,
+    kind: DialogKind::Alert,
+    message: "x".repeat((LIMITS.max_string + 1) as usize),
+    default_value: String::new(),
+  };
+  let config = FeatureConfig::with_defaults();
+  assert!(!validate_event_configured(&ev, &config, |_| true));
+
+  let mut relaxed = FeatureConfig::with_defaults();
+  assert!(relaxed.set(STRICT_VALIDATION_KEY, false));
+  assert!(validate_event_configured(&ev, &relaxed, |_| true));
+  assert!(!validate_event_configured(&ev, &relaxed, |_| false));
+}
+
+/// A withdrawal carries no payload beyond the fixed-width dialog id, so only
+/// the known-view check applies — and it still does.
+#[test]
+fn dialog_dismissed_is_view_scoped() {
+  let ev = Event::DialogDismissed { id: 1, dialog_id: 7 };
+  assert!(validate_event(&ev, |_| true));
+  assert!(!validate_event(&ev, |_| false));
+}
+
+/// A notification's title and body are both content-supplied and ride the
+/// same string ceiling; one oversized field sinks the whole event. Pages can
+/// mint notifications in a loop, so this is what keeps the broker's memory
+/// bounded. The ceiling is inclusive: exactly `max_string` passes on either
+/// side, and an empty body is legitimate content.
+#[test]
+fn notification_requested_is_bounded_and_view_scoped() {
+  let ev = |title: String, body: String| Event::NotificationRequested {
+    id: 1,
+    notification_id: 7,
+    title,
+    body,
+  };
+  assert!(validate_event(&ev("hi".into(), "there".into()), |_| true));
+  // Empty strings are legitimate content, not refusals.
+  assert!(validate_event(&ev(String::new(), String::new()), |_| true));
+  // Exactly the ceiling passes on either side (inclusive).
+  let at_cap = "x".repeat(LIMITS.max_string as usize);
+  assert!(validate_event(&ev(at_cap.clone(), String::new()), |_| true));
+  assert!(validate_event(&ev(String::new(), at_cap), |_| true));
+  // Unknown view is rejected regardless of an otherwise valid payload.
+  assert!(!validate_event(&ev("hi".into(), "there".into()), |_| false));
+
+  let oversized = "x".repeat((LIMITS.max_string + 1) as usize);
+  // Each field on its own sinks the event...
+  assert!(!validate_event(&ev(oversized.clone(), "".into()), |_| true));
+  assert!(!validate_event(&ev("".into(), oversized), |_| true));
+  // ...including when both are oversized at once.
+  assert!(!validate_event(
+    &ev(
+      "x".repeat((LIMITS.max_string + 1) as usize),
+      "x".repeat((LIMITS.max_string + 1) as usize)
+    ),
+    |_| true
+  ));
+}
+
+/// The notification string ceiling follows strict validation like every
+/// other string ceiling: relaxed mode lets the oversized form through — but
+/// the unknown-view check survives relaxation in both modes.
+#[test]
+fn notification_text_ceiling_follows_strict_validation() {
+  let ev = Event::NotificationRequested {
+    id: 1,
+    notification_id: 7,
+    title: "x".repeat((LIMITS.max_string + 1) as usize),
+    body: String::new(),
+  };
+  let config = FeatureConfig::with_defaults();
+  assert!(!validate_event_configured(&ev, &config, |_| true));
+
+  let mut relaxed = FeatureConfig::with_defaults();
+  assert!(relaxed.set(STRICT_VALIDATION_KEY, false));
+  assert!(validate_event_configured(&ev, &relaxed, |_| true));
+  assert!(!validate_event_configured(&ev, &relaxed, |_| false));
 }
 
 #[test]
@@ -342,16 +514,17 @@ fn strings_at_the_exact_ceiling_are_accepted() {
     |_| true
   ));
   assert!(validate_event(
-    &Event::ImeUpdate {
+    &Event::TitleChanged {
       id: 1,
-      text: at_cap.clone()
+      title: at_cap.clone(),
     },
     |_| true
   ));
   assert!(validate_event(
-    &Event::TitleChanged {
+    &Event::ConsoleMessage {
       id: 1,
-      title: at_cap.clone(),
+      level: ConsoleLevel::Log,
+      text: at_cap.clone(),
     },
     |_| true
   ));

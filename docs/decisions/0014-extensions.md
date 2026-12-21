@@ -89,8 +89,8 @@ dynamic evaluation) is the known member. The policy for such capabilities:
 - **Where the switch lives is pinned at staging step 1, not assumed:**
     settings state today is session-scoped and `browser_config` defers only
     SPLIT_PROCESS and OS_POLICY to next launch, so persisting per-extension
-    switches across launches needs a storage decision; until one lands they
-    are session-only, and the UI says so.
+    switches across launches needs a storage decision — ADR-0015 proposes
+    one; until it lands they are session-only, and the UI says so.
 
 ### Injection grants follow the permission model
 

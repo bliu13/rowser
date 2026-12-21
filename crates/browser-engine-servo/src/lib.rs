@@ -106,18 +106,17 @@ pub const EVENT_QUEUE_CAPACITY: usize = 256;
 
 /// Push an event into the bounded queue, applying the drop policy when full.
 ///
-/// Policy (ADR-0005): high-frequency, stateless events (`ImeUpdate`) are
-/// dropped first — a stale IME commit is worthless once a newer one exists.
-/// Eviction then takes the oldest event that is neither a terminal signal
+/// Policy (ADR-0005): eviction takes the oldest event that is neither a terminal signal
 /// (see [`is_terminal_signal`]) nor a user-decision prompt (see
 /// [`is_prompt_signal`]): losing a load-completion or crash report, or a
 /// prompt the shell has not seen yet, is worse than losing a duplicate title
-/// update. Prompts (`PermissionRequested`, `AuthenticationRequested`) are
-/// sacrificed only when nothing else evictable remains — and still ahead of
-/// any terminal signal. If every buffered event is terminal, the oldest goes
-/// anyway: the incoming event still has to fit. `FrameReady` is never
-/// dropped silently: a frame that cannot be queued means the broker is not
-/// draining, so it is logged loudly rather than evicted like the others.
+/// update. Prompts (`PermissionRequested`, `AuthenticationRequested`,
+/// `DialogRequested`) are sacrificed only when nothing else evictable
+/// remains — and still ahead of any terminal signal. If every buffered event
+/// is terminal, the oldest goes anyway: the incoming event still has to fit.
+/// `FrameReady` is never dropped silently: a frame that cannot be queued
+/// means the broker is not draining, so it is logged loudly rather than
+/// evicted like the others.
 ///
 /// Returns `true` if the event was queued, `false` if it was dropped.
 fn push_with_backpressure(queue: &mut VecDeque<Event>, ev: Event) -> bool {
@@ -125,17 +124,9 @@ fn push_with_backpressure(queue: &mut VecDeque<Event>, ev: Event) -> bool {
     queue.push_back(ev);
     return true;
   }
-  // Queue is full. Drop a droppable event if one is present, else evict the
-  // oldest buffered event. Log sparsely: a flood is itself a signal.
-  if let Some(pos) = queue.iter().position(|e| matches!(e, Event::ImeUpdate { .. })) {
-    queue.remove(pos);
-    queue.push_back(ev);
-    log::warn!("event queue full; dropped a stale ImeUpdate to make room");
-    return true;
-  }
-  // Nothing droppable left. A frame that cannot be queued is a loud signal
-  // that the broker is not draining; everything else evicts the oldest
-  // event that is not a terminal signal.
+  // Queue is full. A frame that cannot be queued is a loud signal that the
+  // broker is not draining; everything else evicts the oldest event that is
+  // not a terminal signal.
   if matches!(ev, Event::FrameReady { .. }) {
     log::warn!("event queue full; FrameReady cannot be queued (broker not draining)");
     return false;
@@ -182,15 +173,16 @@ fn is_terminal_signal(ev: &Event) -> bool {
   )
 }
 
-/// Whether an event is a user-decision prompt: a permission request or an
-/// HTTP authentication challenge. Losing one means the shell never asks and
-/// the engine keeps the request held while the load waits, so eviction takes
-/// these only as a last resort — behind every other non-terminal event and
-/// ahead of terminal signals (see [`push_with_backpressure`]).
+/// Whether an event is a user-decision prompt: a permission request, an HTTP
+/// authentication challenge, or a JavaScript dialog. Losing one means the
+/// shell never asks and the engine keeps the request held while the load
+/// (or the page's script) waits, so eviction takes these only as a last
+/// resort — behind every other non-terminal event and ahead of terminal
+/// signals (see [`push_with_backpressure`]).
 fn is_prompt_signal(ev: &Event) -> bool {
   matches!(
     ev,
-    Event::PermissionRequested { .. } | Event::AuthenticationRequested { .. }
+    Event::PermissionRequested { .. } | Event::AuthenticationRequested { .. } | Event::DialogRequested { .. }
   )
 }
 
@@ -299,10 +291,12 @@ impl EngineAdapter {
         | Command::RevokePermission { .. }
         | Command::SupplyCredentials { .. }
         | Command::CancelAuthentication { .. }
+        | Command::DialogDecision { .. }
         // History steps: the stub keeps no session history, so there is
-        // nothing to step through and no event is emitted (content decides
-        // whether a step exists — a real adapter pops its history here
-        // and reports the new URL).
+        // nothing to step through; emitting nothing is exactly right —
+        // "no steps" is the broker's default availability. The real adapter
+        // pops its history here and reports availability changes via
+        // `Event::HistoryState`.
         | Command::GoBack { .. }
         | Command::GoForward { .. } => {
           // Accepted and ignored: the stub has nothing to act on here. The

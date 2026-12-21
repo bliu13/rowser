@@ -1,6 +1,6 @@
 use super::*;
 use browser_core::BrowserState;
-use browser_protocol::{Command, MediaAction, Permission};
+use browser_protocol::{Command, DialogKind, MediaAction, Permission};
 use crossbeam_channel::{Receiver, Sender};
 
 /// `parse` succeeded and yielded a command (or confirmed the no-op).
@@ -113,6 +113,34 @@ fn parses_each_verb() {
     parsed("cancel 1 3"),
     Some(ReplCommand::CancelAuthentication { id: 1, nth: 3 })
   );
+  assert_eq!(
+    parsed("dialog 1 2 ok"),
+    Some(ReplCommand::Dialog {
+      id: 1,
+      nth: 2,
+      accepted: true,
+      text: None,
+    })
+  );
+  // The prompt entry is the rest of the line: its spaces are part of it.
+  assert_eq!(
+    parsed("dialog 1 2 ok ada lovelace"),
+    Some(ReplCommand::Dialog {
+      id: 1,
+      nth: 2,
+      accepted: true,
+      text: Some("ada lovelace".to_string()),
+    })
+  );
+  assert_eq!(
+    parsed("dialog 1 2 cancel"),
+    Some(ReplCommand::Dialog {
+      id: 1,
+      nth: 2,
+      accepted: false,
+      text: None,
+    })
+  );
   assert_eq!(parsed("features"), Some(ReplCommand::Features));
   assert_eq!(
     parsed("set network.http3 false"),
@@ -171,6 +199,15 @@ fn rejects_malformed_lines_with_a_reason() {
   assert!(rejected("cancel zero 1").contains("tab id"));
   assert!(rejected("auth 0 0 alice pass").contains("request number"));
   assert!(rejected("cancel 0 x").contains("request number"));
+  // Dialog decisions.
+  assert!(rejected("dialog").contains("usage"));
+  assert!(rejected("dialog 0").contains("usage"));
+  assert!(rejected("dialog 0 1").contains("usage"));
+  assert!(rejected("dialog zero 1 ok").contains("tab id"));
+  assert!(rejected("dialog 0 0 ok").contains("request number"));
+  assert!(rejected("dialog 0 1 maybe").contains("not a dialog decision"));
+  // A cancel answers nothing: text riding along is refused, not ignored.
+  assert!(rejected("dialog 0 1 cancel extra").contains("takes no text"));
   // Verbs that take nothing.
   assert!(rejected("tabs now").contains("no arguments"));
   assert!(rejected("quit 42").contains("no arguments"));
@@ -183,7 +220,6 @@ fn rejects_malformed_lines_with_a_reason() {
 fn permission_names_round_trip() {
   let all = [
     Permission::Geolocation,
-    Permission::ClipboardRead,
     Permission::Camera,
     Permission::Microphone,
     Permission::Notifications,
@@ -625,6 +661,199 @@ fn authentication_commands_drive_the_broker() {
   assert!(message.contains("at most"), "{message}");
 }
 
+/// `pending` numbers a tab's held dialogs by position and shows their kind,
+/// message, and a prompt's pre-filled entry; the `dialog` verb answers them
+/// — the decision verbatim on the wire, a prompt's entry spaces included. The
+/// refusals are pinned too: an alert cannot be cancelled, a prompt accept
+/// needs its entry (the hint carries the command shape), over-long text is
+/// refused with the cap named, and an unknown tab or a spent number is its
+/// own mistake. Nothing a refusal touched rides the wire.
+#[test]
+fn dialog_commands_drive_the_broker() {
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (to_engine_tx, commands) = crossbeam_channel::unbounded();
+  for ev in [
+    browser_protocol::Event::DialogRequested {
+      id: 0,
+      dialog_id: 11,
+      kind: DialogKind::Alert,
+      message: "hello".into(),
+      default_value: String::new(),
+    },
+    browser_protocol::Event::DialogRequested {
+      id: 0,
+      dialog_id: 12,
+      kind: DialogKind::Prompt,
+      message: "name?".into(),
+      default_value: "ada".into(),
+    },
+    browser_protocol::Event::DialogRequested {
+      id: 0,
+      dialog_id: 13,
+      kind: DialogKind::Confirm,
+      message: "sure?".into(),
+      default_value: String::new(),
+    },
+  ] {
+    events_tx.send(ev).expect("inject event");
+  }
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let mut shell = ConsoleShell::with_channels(state, to_engine_tx, events_rx);
+  shell.pump_events();
+
+  // The prompt numbers the held dialogs by position, naming each kind and
+  // showing a prompt's pre-filled entry.
+  let (_, message) = execute(&mut shell, ReplCommand::Pending { id: 0 });
+  assert!(message.contains("1. alert: hello"), "{message}");
+  assert!(message.contains("2. prompt: name? [default: ada]"), "{message}");
+  assert!(message.contains("3. confirm: sure?"), "{message}");
+
+  // A prompt accept without its entry is refused with the fix spelled out —
+  // and nothing rides the wire.
+  let (_, message) = execute(
+    &mut shell,
+    ReplCommand::Dialog {
+      id: 0,
+      nth: 2,
+      accepted: true,
+      text: None,
+    },
+  );
+  assert!(message.contains("accepting needs the entry"), "{message}");
+  assert!(commands.try_recv().is_err(), "a refusal sends nothing");
+
+  // An alert cannot be cancelled: the kind rule refuses, the dialog stays
+  // held, and nothing rides the wire.
+  let (_, message) = execute(
+    &mut shell,
+    ReplCommand::Dialog {
+      id: 0,
+      nth: 1,
+      accepted: false,
+      text: None,
+    },
+  );
+  assert!(message.contains("refused"), "{message}");
+  assert!(commands.try_recv().is_err(), "a refusal sends nothing");
+
+  // Answering the prompt puts the decision and its entry verbatim on the
+  // wire — spaces included.
+  let (outcome, message) = execute(
+    &mut shell,
+    ReplCommand::Dialog {
+      id: 0,
+      nth: 2,
+      accepted: true,
+      text: Some("ada lovelace".to_string()),
+    },
+  );
+  assert_eq!(outcome, Outcome::Stay);
+  assert!(message.contains("answered dialog 2"), "{message}");
+  match commands.recv().expect("decision command") {
+    Command::DialogDecision {
+      id,
+      dialog_id,
+      accepted,
+      text,
+    } => {
+      assert_eq!(id, 0);
+      assert_eq!(dialog_id, 12);
+      assert!(accepted);
+      assert_eq!(text.as_deref(), Some("ada lovelace"));
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // Answering renumbers positionally — the confirm is now 2 — and
+  // cancelling it sends the choice with no text at all.
+  let (_, message) = execute(
+    &mut shell,
+    ReplCommand::Dialog {
+      id: 0,
+      nth: 2,
+      accepted: false,
+      text: None,
+    },
+  );
+  assert!(message.contains("answered dialog 2"), "{message}");
+  match commands.recv().expect("decision command") {
+    Command::DialogDecision {
+      id,
+      dialog_id,
+      accepted,
+      text,
+    } => {
+      assert_eq!((id, dialog_id), (0, 13));
+      assert!(!accepted);
+      assert_eq!(text, None);
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // Only the alert is left, so every number past 1 is out of range.
+  let (_, message) = execute(
+    &mut shell,
+    ReplCommand::Dialog {
+      id: 0,
+      nth: 2,
+      accepted: true,
+      text: Some("late".into()),
+    },
+  );
+  assert!(message.contains("no dialog number 2"), "{message}");
+
+  // An unknown tab is a distinct mistake from "no such dialog".
+  let (_, message) = execute(
+    &mut shell,
+    ReplCommand::Dialog {
+      id: 404,
+      nth: 1,
+      accepted: true,
+      text: None,
+    },
+  );
+  assert!(message.contains("no such tab"), "{message}");
+
+  // Over-long prompt text is refused with the cap named — never truncated
+  // into a wrong answer, and the dialog's message is never echoed.
+  let long = "x".repeat(browser_protocol::MAX_PROMPT_TEXT_LEN + 1);
+  let (_, message) = execute(
+    &mut shell,
+    ReplCommand::Dialog {
+      id: 0,
+      nth: 1,
+      accepted: true,
+      text: Some(long),
+    },
+  );
+  assert!(message.contains("at most"), "{message}");
+  assert!(commands.try_recv().is_err(), "a refusal sends nothing");
+
+  // The last held dialog answers, and the tab is clear.
+  let (_, message) = execute(
+    &mut shell,
+    ReplCommand::Dialog {
+      id: 0,
+      nth: 1,
+      accepted: true,
+      text: None,
+    },
+  );
+  assert!(message.contains("answered dialog 1"), "{message}");
+  match commands.recv().expect("decision command") {
+    Command::DialogDecision {
+      dialog_id, accepted, ..
+    } => {
+      assert_eq!(dialog_id, 11);
+      assert!(accepted);
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+  let (_, message) = execute(&mut shell, ReplCommand::Pending { id: 0 });
+  assert_eq!(message, "tab 0: no pending requests");
+}
+
 #[test]
 fn tabs_lists_open_tabs_until_the_last_one_closes() {
   let (mut shell, _commands, _events_tx) = shell_with_tab();
@@ -754,5 +983,6 @@ fn help_shows_the_usage() {
   let (outcome, message) = execute(&mut shell, ReplCommand::Help);
   assert_eq!(outcome, Outcome::Stay);
   assert!(message.contains("open <url>"), "{message}");
+  assert!(message.contains("dialog <id> <n> ok"), "{message}");
   assert!(message.contains("quit"), "{message}");
 }

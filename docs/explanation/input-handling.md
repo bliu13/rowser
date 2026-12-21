@@ -1,7 +1,7 @@
 # Explanation: input handling
 
-How a gesture — a key press, a pointer click, a wheel scroll — becomes an
-event rowser delivers to the engine. The short version: the iced UI maps
+How a gesture — a key press, a pointer click, a wheel scroll, an input
+method commit — becomes an event rowser delivers to the engine. The short version: the iced UI maps
 platform events into protocol `InputEvent` values (`browser-protocol`),
 the shell forwards them over the typed seam behind one liveness guard, and
 the engine adapter translates them into Servo's own input types.
@@ -57,11 +57,13 @@ event to every widget regardless of where the cursor is, so the viewport's
   viewport widget entirely) is clamped back onto the nearest edge of the
   page. The page never keeps a button stuck down.
 
-**Keyboard goes through an app-level subscription**, not the viewport:
-`iced::event::listen_with` receives only events no widget claimed
-(`Status::Ignored`). That is the whole focus-routing story — typing goes to
-the focused control, and to the page only when nothing else took the key.
-Two details keep Servo's input state honest:
+**Keyboard (and input-method) events go through an app-level subscription**,
+not the viewport: `iced::event::listen_with` receives only events no widget
+claimed (`Status::Ignored`). That is the whole focus-routing story — typing
+goes to the focused control, and to the page only when nothing else took
+the key. Input-method session events ride the same road; whether they
+belong to the page is decided in `App::update` (see below). Two details
+keep Servo's input state honest:
 
 - **Key spelling mirrors press against release.** A key travels as the text
   it produced when there is any (a shifted character arrives as its real
@@ -74,6 +76,42 @@ Two details keep Servo's input state honest:
   keyboard-types bit flags (alt `0x1`, control `0x8`, meta `0x40`, shift
   `0x200`); iced's own bit positions differ, so `modifier_bits` translates
   rather than passing numbers through.
+
+## Input methods (IME)
+
+Text composition — CJK, candidate-window input — travels a second road
+beside keys. The engine reports which views hold a focused editable
+element as `Event::ImeContext` (shown when Servo shows an `InputMethod`
+embedder control, hidden on blur); the broker records it per tab. The
+windowed UI offers the OS input method for the selected view only while
+that report says the page has a focused editable element: iced's own text
+fields capture their commits but leave preedit chatter uncaptured, so
+without the engine's report that chatter would reach a page with nothing
+to compose into.
+
+Uncaptured input-method events are mapped by `App::apply_ime_event` onto
+the protocol's composition lifecycle, which mirrors Servo's seam
+one-to-one:
+
+- The first non-empty preedit opens a composition — start with the empty
+  initial preedit, then the full text (Servo's canonical sequence).
+- Later preedits replace the in-flight one (the seam carries the full
+  preedit string, not an append); an empty preedit is a cleared candidate
+  window — an empty update.
+- A commit ends the composition carrying its text; outside one it commits
+  directly (Servo accepts a commit without an active composition).
+- A session closing mid-composition abandons it (`Dismissed`, not
+  committed); a reopen without a close in between starts over.
+
+A composition never spans tabs: switching selection or closing the
+selected tab forgets the tracking, so a commit on the new view can never
+end another page's composition.
+
+Composition text is content-boundary text like console output and dialog
+entries: bounded (`MAX_IME_TEXT_LEN`) and never logged — the adapter logs
+kind and size only. The console shell has no IME surface (it owns no
+windowing-system input session); it records the focus reports like every
+other event.
 
 ## Coordinates: undoing the letterbox
 
@@ -116,6 +154,7 @@ and hands it to the target webview:
 | `Pointer` | `MouseButtonEvent` | Button codes 0/1/2 map to primary/auxiliary/secondary; any other code is unmappable |
 | `PointerMoved` | `MouseMoveEvent` | Hover position only, no button state |
 | `Scroll` | `WheelEvent` | `lines` selects delta mode (line-based wheel vs pixel-based trackpad); the broker's input path carries no modifier state with wheel events, so Servo's shift-to-horizontal swap never triggers here |
+| `Ime` | `ImeEvent` | Composition/commit/dismissed map one-to-one onto Servo's own event; over-long text is unrepresentable and dropped rather than truncated |
 
 An event that cannot be represented — an unknown button code, an
 unparseable key string — is dropped with a debug log rather than forwarded

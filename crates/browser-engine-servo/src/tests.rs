@@ -444,12 +444,13 @@ fn backpressure_caps_queue_growth() {
   assert_eq!(queue.len(), EVENT_QUEUE_CAPACITY, "queue must stay bounded");
 }
 
-/// Stale IME commits are dropped first when the queue is full: a newer
-/// commit supersedes an older one, so losing the old is safe.
+/// An IME context report has no drop-first carve-out: pushing one into a
+/// full queue evicts the oldest evictable event like any other push, and
+/// the context itself is queued.
 #[test]
-fn backpressure_drops_stale_ime_first() {
+fn backpressure_ime_context_has_no_drop_first_carve_out() {
   let mut queue: VecDeque<Event> = VecDeque::new();
-  // Fill with state-transition events, then add one IME update.
+  // Fill with state-transition events.
   for i in 0..EVENT_QUEUE_CAPACITY {
     push_with_backpressure(
       &mut queue,
@@ -459,15 +460,22 @@ fn backpressure_drops_stale_ime_first() {
       },
     );
   }
-  push_with_backpressure(
+  // The context enters a full queue by evicting the oldest UrlChanged.
+  assert!(push_with_backpressure(
     &mut queue,
-    Event::ImeUpdate {
-      id: 1,
-      text: "x".into(),
-    },
+    Event::ImeContext { id: 1, focused: true }
+  ));
+  assert_eq!(queue.len(), EVENT_QUEUE_CAPACITY);
+  assert_eq!(
+    queue.front().and_then(|e| match e {
+      Event::UrlChanged { url, .. } => Some(url.as_str()),
+      _ => None,
+    }),
+    Some("https://e/1"),
+    "the oldest evictable event must go, not the incoming context's slot"
   );
-  // Queue is at capacity; the next push must evict the IME update, not a
-  // state transition.
+  // One more push evicts the next-oldest event; the context survives while
+  // older evictable events remain ahead of it.
   push_with_backpressure(
     &mut queue,
     Event::UrlChanged {
@@ -477,9 +485,48 @@ fn backpressure_drops_stale_ime_first() {
   );
   assert_eq!(queue.len(), EVENT_QUEUE_CAPACITY);
   assert!(
-    !queue.iter().any(|e| matches!(e, Event::ImeUpdate { .. })),
-    "stale IME update should have been dropped"
+    queue.iter().any(|e| matches!(e, Event::ImeContext { .. })),
+    "the context must survive while older evictable events remain"
   );
+}
+
+/// An IME context report is evictable like any ordinary event: when nothing
+/// older remains evictable (only terminal signals), the context itself is
+/// what eviction takes.
+#[test]
+fn backpressure_ime_context_is_evictable_when_nothing_older_remains() {
+  let mut queue: VecDeque<Event> = VecDeque::new();
+  // Fill with terminal signals only.
+  for _ in 0..EVENT_QUEUE_CAPACITY {
+    push_with_backpressure(
+      &mut queue,
+      Event::LoadState {
+        id: 1,
+        state: browser_protocol::LoadState::Complete,
+      },
+    );
+  }
+  // Everything buffered is terminal, so the oldest terminal goes and the
+  // context is queued.
+  assert!(push_with_backpressure(
+    &mut queue,
+    Event::ImeContext { id: 1, focused: false }
+  ));
+  // The next push finds the context as the only non-terminal, non-prompt
+  // event and evicts it — no special protection for IME state.
+  push_with_backpressure(
+    &mut queue,
+    Event::UrlChanged {
+      id: 1,
+      url: "https://new".into(),
+    },
+  );
+  assert!(
+    !queue.iter().any(|e| matches!(e, Event::ImeContext { .. })),
+    "the context must be evictable when nothing older remains"
+  );
+  let terminals = queue.iter().filter(|e| matches!(e, Event::LoadState { .. })).count();
+  assert_eq!(terminals, EVENT_QUEUE_CAPACITY - 1);
 }
 
 /// A flood of Navigate commands must not grow broker memory without bound.
@@ -560,7 +607,7 @@ fn backpressure_protects_prompts_from_eviction() {
       },
     );
   }
-  // Both prompt families enter the full queue (each evicts an oldest
+  // Every prompt family enters the full queue (each evicts an oldest
   // UrlChanged on the way in) and must survive the next wave.
   push_with_backpressure(
     &mut queue,
@@ -575,6 +622,16 @@ fn backpressure_protects_prompts_from_eviction() {
       id: 1,
       url: "https://challenge.example/".into(),
       for_proxy: false,
+    },
+  );
+  push_with_backpressure(
+    &mut queue,
+    Event::DialogRequested {
+      id: 1,
+      dialog_id: 1,
+      kind: browser_protocol::DialogKind::Confirm,
+      message: "sure?".into(),
+      default_value: String::new(),
     },
   );
   for i in 0..10 {
@@ -593,6 +650,10 @@ fn backpressure_protects_prompts_from_eviction() {
   assert!(
     queue.iter().any(|e| matches!(e, Event::AuthenticationRequested { .. })),
     "an authentication prompt must not be evicted while evictable events remain"
+  );
+  assert!(
+    queue.iter().any(|e| matches!(e, Event::DialogRequested { .. })),
+    "a dialog prompt must not be evicted while evictable events remain — the page's script waits on the decision"
   );
 }
 

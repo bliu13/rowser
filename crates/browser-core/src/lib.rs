@@ -3,8 +3,8 @@
 //! the sandbox layer); shells only present and forward.
 
 use browser_config::{FeatureConfig, keys};
-use browser_protocol::{LoadState, Permission, PlaybackState, ViewId};
-use std::collections::HashMap;
+use browser_protocol::{ConsoleLevel, DialogKind, LoadState, Permission, PlaybackState, ViewId};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub mod address;
 
@@ -29,6 +29,17 @@ pub struct BrowserState {
   /// would be a security hole, so `permissions.brokered` deliberately
   /// does not affect it.
   authentications: HashMap<ViewId, Vec<PendingAuthentication>>,
+  /// JavaScript dialogs a tab holds awaiting an answer, keyed by tab like
+  /// permissions and authentications. Unlike either there is no dedup key:
+  /// every `alert`/`confirm`/`prompt` call is its own record, correlated by
+  /// the engine-assigned dialog id. The adapter bounds how many it holds per
+  /// view, so this collection cannot grow without limit.
+  dialogs: HashMap<ViewId, Vec<PendingDialog>>,
+  /// Tabs whose content has a focused editable element (engine-reported
+  /// through the input-method control seam): shells use this to decide
+  /// whether to offer the OS input method for a view. A set, not per-tab
+  /// state — there is nothing to correlate beyond the tab id.
+  ime_focused: HashSet<ViewId>,
   config: FeatureConfig,
 }
 
@@ -61,11 +72,25 @@ pub struct Tab {
   /// until the page sets `navigator.mediaSession` state or a media element
   /// reports a title. See [`MediaState`].
   pub media: Option<MediaState>,
+  /// Console messages reported by the tab's content, oldest first, capped
+  /// at [`MAX_CONSOLE_MESSAGES`] (the oldest entry is evicted past the
+  /// cap). Records in arrival order across navigations — like a browser
+  /// console with "preserve log" on, the tab's output outlives its pages —
+  /// and bounded so a page printing in a loop cannot grow broker memory.
+  /// The text is content-supplied and may carry secrets: present it only
+  /// where the user asked for console output, never in logs. See
+  /// [`ConsoleEntry`] and [`BrowserState::apply_console_message`].
+  pub console: VecDeque<ConsoleEntry>,
   /// Pending http retry from address-bar scheme inference: set when a
   /// bare-host navigation (which loads https first) starts, consumed when
   /// that load fails — see [`BrowserState::take_http_fallback`]. Dropped
   /// with the tab; the resolution itself lives in [`crate::address`].
   pub scheme_fallback: Option<String>,
+  /// Session-history step availability for back/forward controls, as
+  /// reported by the engine via `Event::HistoryState`. New tabs start with
+  /// both false — no steps until the history says otherwise.
+  pub can_go_back: bool,
+  pub can_go_forward: bool,
 }
 
 /// The load outcome a tab has reached, as recorded in broker state
@@ -116,6 +141,24 @@ impl Default for MediaState {
   }
 }
 
+/// How many console messages one tab keeps before the oldest is evicted.
+/// Bounded like the engine's event queue (ADR-0005) but per tab and much
+/// larger: a busy page should keep a useful recent history, while a hostile
+/// or buggy print loop cannot grow broker memory without limit. The cap is
+/// entries, not bytes — the per-message size ceiling is the sandbox's
+/// `max_string`, enforced before messages ever reach this ring.
+pub const MAX_CONSOLE_MESSAGES: usize = 256;
+
+/// One console message recorded from a tab's content (`console.log` and
+/// friends). Shells present the broker's ring where a console surface is
+/// wanted; the text is content-supplied and may carry anything the page
+/// printed, so it must never be logged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleEntry {
+  pub level: ConsoleLevel,
+  pub text: String,
+}
+
 /// The lifecycle state of one permission on one tab (ADR-0012 phase 2).
 /// There is no `NotRequested` variant: a permission with no record in the
 /// broker was never requested — or its request was denied, and denial
@@ -151,6 +194,21 @@ pub struct PendingAuthentication {
   pub for_proxy: bool,
 }
 
+/// One JavaScript dialog a tab holds awaiting the user's decision: an
+/// `alert`, `confirm`, or `prompt` raised by content. The engine holds the
+/// dialog itself until answered; this record lets the shell present it and
+/// resolve it, correlated by the engine-assigned `dialog_id` (meaningful
+/// only alongside its view id). The message and default value are
+/// content-supplied text and may carry anything the page put there — never
+/// log them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDialog {
+  pub dialog_id: u64,
+  pub kind: DialogKind,
+  pub message: String,
+  pub default_value: String,
+}
+
 impl BrowserState {
   pub fn new() -> Self {
     Self::default()
@@ -177,7 +235,10 @@ impl BrowserState {
         title: String::new(),
         load: LoadOutcome::Loading,
         media: None,
+        console: VecDeque::new(),
         scheme_fallback: None,
+        can_go_back: false,
+        can_go_forward: false,
       },
     );
     id
@@ -187,6 +248,8 @@ impl BrowserState {
     self.tabs.remove(&id);
     self.permissions.remove(&id);
     self.authentications.remove(&id);
+    self.dialogs.remove(&id);
+    self.ime_focused.remove(&id);
   }
 
   /// Read-only tab lookup. Shells render from this; they never mutate
@@ -243,6 +306,27 @@ impl BrowserState {
       return false;
     };
     tab.load = LoadOutcome::Crashed;
+    true
+  }
+
+  /// Record a validated console message on a tab's bounded ring
+  /// ([`Tab::console`]). The ring evicts the oldest entry past
+  /// [`MAX_CONSOLE_MESSAGES`], so a page printing in a loop keeps a useful
+  /// recent history without growing broker memory. The text arrives
+  /// already validated (bounded by the sandbox ceiling); this only bounds
+  /// the count.
+  ///
+  /// Returns `false` for an unknown tab: like the other apply methods, this
+  /// is a structural rejection — a tab closed in between, or a caller that
+  /// skipped validation — and the message is simply dropped.
+  pub fn apply_console_message(&mut self, id: ViewId, level: ConsoleLevel, text: String) -> bool {
+    let Some(tab) = self.tabs.get_mut(&id) else {
+      return false;
+    };
+    if tab.console.len() >= MAX_CONSOLE_MESSAGES {
+      tab.console.pop_front();
+    }
+    tab.console.push_back(ConsoleEntry { level, text });
     true
   }
 
@@ -503,6 +587,84 @@ impl BrowserState {
       }
     }
     removed
+  }
+
+  /// Record a held JavaScript dialog from a validated engine event. Every
+  /// call is its own record — there is no dedup key, because each
+  /// `alert`/`confirm`/`prompt` invocation is a distinct dialog with its own
+  /// engine-assigned id. Returns `false` for an unknown tab (content cannot
+  /// mint held state by naming a view id it was not given); the caller has
+  /// already passed sandbox validation, so the payload sizes are bounded.
+  pub fn request_dialog(
+    &mut self,
+    id: ViewId,
+    dialog_id: u64,
+    kind: DialogKind,
+    message: String,
+    default_value: String,
+  ) -> bool {
+    if !self.tabs.contains_key(&id) {
+      return false;
+    }
+    self.dialogs.entry(id).or_default().push(PendingDialog {
+      dialog_id,
+      kind,
+      message,
+      default_value,
+    });
+    true
+  }
+
+  /// JavaScript dialogs awaiting a decision for a tab, in arrival order.
+  /// Shells render a prompt per record and answer with the same
+  /// `dialog_id`.
+  pub fn pending_dialogs(&self, id: ViewId) -> impl Iterator<Item = &PendingDialog> {
+    self.dialogs.get(&id).into_iter().flatten()
+  }
+
+  /// The user answered (or withdrew) a held dialog: both remove the record —
+  /// there is no post-answer state. Returns the resolved record so the
+  /// caller can tell what was live, or `None` when nothing was held (stale
+  /// id, dismissed dialog, or unknown view) — a decision is only meaningful
+  /// for a dialog this broker still holds.
+  pub fn resolve_dialog(&mut self, id: ViewId, dialog_id: u64) -> Option<PendingDialog> {
+    let resolved = {
+      let records = self.dialogs.get_mut(&id)?;
+      let index = records.iter().position(|pending| pending.dialog_id == dialog_id)?;
+      records.remove(index)
+    };
+    // Drop the tab's entry when nothing is pending any more; the borrow
+    // above ended with its block, so removing here is sound.
+    let empty = self.dialogs.get(&id).is_some_and(Vec::is_empty);
+    if empty {
+      self.dialogs.remove(&id);
+    }
+    Some(resolved)
+  }
+
+  /// Record whether a tab's content has a focused editable element: the
+  /// engine announces the transition when Servo shows or hides the input-
+  /// method control for the view. Shells read [`BrowserState::ime_focused`]
+  /// to decide whether to offer the OS input method for the selected view.
+  /// Returns `false` for an unknown tab (content cannot mint focus state by
+  /// naming a view id it was not given — the same structural rejection as
+  /// [`BrowserState::request_dialog`]); validation usually drops
+  /// unknown-view events before the shells get here.
+  pub fn set_ime_focused(&mut self, id: ViewId, focused: bool) -> bool {
+    if !self.tabs.contains_key(&id) {
+      return false;
+    }
+    if focused {
+      self.ime_focused.insert(id);
+    } else {
+      self.ime_focused.remove(&id);
+    }
+    true
+  }
+
+  /// Whether a tab's content has a focused editable element.
+  pub fn ime_focused(&self, id: ViewId) -> bool {
+    self.ime_focused.contains(&id)
   }
 }
 

@@ -33,7 +33,8 @@
 use super::webdriver;
 use super::{EVENT_QUEUE_CAPACITY, SpawnMode, push_with_backpressure};
 use browser_protocol::{
-  Command, DEFAULT_VIEW_HEIGHT, DEFAULT_VIEW_WIDTH, Event, LoadState, Permission, PlaybackState, ViewId,
+  Command, ConsoleLevel, DEFAULT_VIEW_HEIGHT, DEFAULT_VIEW_WIDTH, DialogKind, Event, LoadState, Permission,
+  PlaybackState, ViewId, is_valid_dialog_decision,
 };
 use crossbeam_channel::{Receiver, Sender, select};
 use std::cell::RefCell;
@@ -44,12 +45,14 @@ use std::rc::Rc;
 use dpi::PhysicalSize;
 use euclid::Point2D;
 use servo::{
-  AuthenticationRequest, Code, CreateNewWebViewRequest, DeviceIntPoint, DeviceIntRect, EventLoopWaker, Image,
+  AuthenticationRequest, Code, CompositionEvent, CompositionState, ConsoleLogLevel, CreateNewWebViewRequest,
+  DeviceIntPoint, DeviceIntRect, EmbedderControl, EmbedderControlId, EventLoopWaker, Image, ImeEvent as ServoImeEvent,
   InputEvent as ServoInputEvent, InputEventId, InputEventResult, KeyState, KeyboardEvent, LoadStatus, Location,
   MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState, Modifiers, MouseButton, MouseButtonAction,
-  MouseButtonEvent, MouseMoveEvent, NavigationRequest, PermissionFeature, PermissionRequest, PixelFormat,
-  RenderingContext, Servo, ServoBuilder, ServoDelegate, ServoError, SoftwareRenderingContext, WebView, WebViewBuilder,
-  WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode, opts::Opts,
+  MouseButtonEvent, MouseMoveEvent, NavigationRequest, Notification, PermissionFeature, PermissionRequest, PixelFormat,
+  RenderingContext, Servo, ServoBuilder, ServoDelegate, ServoError, SimpleDialog, SoftwareRenderingContext,
+  TraversalId, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+  opts::Opts,
 };
 use url::Url;
 
@@ -314,6 +317,231 @@ impl<R> AuthenticationStore<R> {
   }
 }
 
+/// Bound on how many unanswered JavaScript dialogs one view may hold *in
+/// total* before further arrivals are refused at the seam.
+///
+/// Same rationale as [`MAX_PENDING_AUTHENTICATIONS_PER_VIEW`]: dialogs are
+/// per-call (a page looping on `alert()` mints one per iteration), so a
+/// per-view bound is what stops a runaway script growing engine memory
+/// without limit. Overflow is refused, never queued: the caller drops the
+/// control, and Servo's Drop semantics resolve it (alert: acknowledged,
+/// confirm/prompt: cancelled) — fail-safe, never a hang.
+const MAX_HELD_DIALOGS_PER_VIEW: usize = 16;
+
+/// The outcome of holding a JavaScript dialog at the seam.
+enum HoldDialog<R> {
+  /// Held; `dialog_id` is the per-view id the broker correlates the
+  /// shell's answer with.
+  Held { dialog_id: u64 },
+  /// Not held: the cap (or the id space) is reached. The control comes back
+  /// so the caller can drop it — which resolves the dialog through Servo's
+  /// Drop semantics (alert: acknowledged, confirm/prompt: cancelled),
+  /// never a hang.
+  Refused(R),
+}
+
+/// One held JavaScript dialog: what the shell's answer must be routed
+/// through until the decision arrives, the engine withdraws it, or the view
+/// closes.
+struct HeldDialog<R, C> {
+  /// The adapter-allocated wire id: monotonic per view, meaningful only
+  /// alongside the view id.
+  dialog_id: u64,
+  /// Servo's own control id, used solely to match
+  /// `hide_embedder_control` withdrawals internally — it never crosses the
+  /// seam (engine internals stay inside the adapter).
+  control_id: C,
+  /// What the page called (`alert`/`confirm`/`prompt`), needed to judge a
+  /// decision before the dialog leaves the store.
+  kind: DialogKind,
+  /// The Servo control itself, held until answered: dropping it resolves
+  /// the dialog through Servo's Drop semantics.
+  control: R,
+}
+
+/// Unanswered JavaScript dialogs held between Servo and the broker.
+///
+/// Unlike permissions and authentications there is no dedup key: every
+/// `alert`/`confirm`/`prompt` invocation is its own dialog with its own
+/// adapter-allocated id ([`Self::hold`]), because each call blocks the
+/// page's script until *that* dialog is answered. Servo hands the embedder
+/// the dialog control and expects an answer through it — `confirm` or
+/// `dismiss`, or a drop, whose Drop semantics resolve every kind (alert:
+/// Ok; confirm/prompt: Cancel) — so every path that cannot reach a decision
+/// (overflow, withdrawal, close) resolves the page rather than hanging it.
+///
+/// Generic over the control payload `R` and Servo's control-id type `C` so
+/// the hold/cap/id-allocation/withdrawal policy is unit-testable without
+/// Servo's internals — the dialog types cannot be constructed outside the
+/// `servo` crate.
+struct DialogStore<R, C> {
+  /// Held dialogs per view, in arrival order.
+  held: HashMap<ViewId, VecDeque<HeldDialog<R, C>>>,
+  /// The next wire id to allocate per view (absent means none allocated
+  /// yet); monotonic for the life of the view so an id is never reused
+  /// while it could still be live. Pruned with the view.
+  next_dialog_id: HashMap<ViewId, u64>,
+}
+
+impl<R, C> Default for DialogStore<R, C> {
+  fn default() -> Self {
+    Self {
+      held: HashMap::new(),
+      next_dialog_id: HashMap::new(),
+    }
+  }
+}
+
+impl<R, C> DialogStore<R, C> {
+  /// Hold `control` for the view, allocating its wire id. Enforces
+  /// [`MAX_HELD_DIALOGS_PER_VIEW`]; a refused control comes back for the
+  /// caller to drop (Servo's Drop semantics resolve it, never a hang).
+  fn hold(&mut self, view: ViewId, control_id: C, kind: DialogKind, control: R) -> HoldDialog<R> {
+    if self.held.get(&view).map_or(0, VecDeque::len) >= MAX_HELD_DIALOGS_PER_VIEW {
+      return HoldDialog::Refused(control);
+    }
+    // `checked_add` so id-space exhaustion is an explicit refusal, never a
+    // wrap that could recycle an id this view still holds. Unreachable in
+    // practice: a page would have to raise one dialog per u64.
+    let counter = self.next_dialog_id.entry(view).or_insert(0);
+    let Some(dialog_id) = counter.checked_add(1) else {
+      return HoldDialog::Refused(control);
+    };
+    *counter = dialog_id;
+    self.held.entry(view).or_default().push_back(HeldDialog {
+      dialog_id,
+      control_id,
+      kind,
+      control,
+    });
+    HoldDialog::Held { dialog_id }
+  }
+
+  /// The kind of the dialog held under `dialog_id`, without popping: a
+  /// decision must be judged against it *before* the dialog leaves the
+  /// store, because an invalid one (an alert asked to cancel, a prompt
+  /// accepted without text) has to stay held for the shell to correct.
+  fn peek_kind(&self, view: ViewId, dialog_id: u64) -> Option<DialogKind> {
+    self
+      .held
+      .get(&view)?
+      .iter()
+      .find(|entry| entry.dialog_id == dialog_id)
+      .map(|entry| entry.kind)
+  }
+
+  /// Take the dialog held under `dialog_id` and remove it. `None` means
+  /// nothing was held: the decision was stale.
+  fn remove(&mut self, view: ViewId, dialog_id: u64) -> Option<R> {
+    let removed = match self.held.get_mut(&view) {
+      Some(entries) => {
+        let index = entries.iter().position(|entry| entry.dialog_id == dialog_id)?;
+        // The index is this queue's own, so the removal cannot fail —
+        // mapped rather than unwrapped.
+        entries.remove(index).map(|entry| entry.control)
+      }
+      None => return None,
+    };
+    // Drop the view's queue when nothing is held under it any more; the
+    // borrow above has ended, so removing here is sound. (The id counter
+    // stays: ids are never reused while the view lives.)
+    let empty = self.held.get(&view).is_some_and(VecDeque::is_empty);
+    if empty {
+      self.held.remove(&view);
+    }
+    removed
+  }
+
+  /// Discard every held dialog for `view` — the view is gone, so its
+  /// dialogs can never be answered. They are returned so the caller drops
+  /// them (dropping resolves each through Servo's Drop semantics: alert
+  /// acknowledged, confirm/prompt cancelled). The id counter goes with
+  /// them, keeping the per-view state bounded with the rest.
+  fn forget_view(&mut self, view: ViewId) -> Vec<R> {
+    self.next_dialog_id.remove(&view);
+    self
+      .held
+      .remove(&view)
+      .map(|entries| entries.into_iter().map(|entry| entry.control).collect())
+      .unwrap_or_default()
+  }
+}
+
+impl<R, C: PartialEq> DialogStore<R, C> {
+  /// Withdraw a dialog Servo has hidden (`hide_embedder_control`): take it
+  /// out of the store by its internal control id and return its wire id
+  /// with the control, for the caller to drop (Drop semantics resolve it)
+  /// and announce. `None` when the view holds nothing under that control —
+  /// an unheld control (a picker, an input method) or a stale withdrawal.
+  fn hide(&mut self, view: ViewId, control_id: C) -> Option<(u64, R)> {
+    let hidden = match self.held.get_mut(&view) {
+      Some(entries) => {
+        let index = entries.iter().position(|entry| entry.control_id == control_id)?;
+        // As in `remove`: the removal cannot fail, and is mapped, not unwrapped.
+        entries.remove(index).map(|entry| (entry.dialog_id, entry.control))
+      }
+      None => return None,
+    };
+    // Drop the view's queue when nothing is held under it any more, as in
+    // `remove` (the id counter stays).
+    let empty = self.held.get(&view).is_some_and(VecDeque::is_empty);
+    if empty {
+      self.held.remove(&view);
+    }
+    hidden
+  }
+}
+
+/// Per-view monotonic notification wire ids — the id-allocation policy of
+/// [`DialogStore`], without its held-control bookkeeping (a notification
+/// blocks nothing, so nothing is held waiting on the id).
+///
+/// Separate and payload-free so the allocation policy stays unit-testable
+/// without Servo's internals: ids are allocated per view and monotonic for
+/// the life of the view (never reused while it lives, so a shell can trust
+/// an id to name exactly one notice), and pruned when the view closes.
+#[derive(Default)]
+struct NotificationIds {
+  /// The next wire id to allocate per view (absent means none allocated
+  /// yet); pruned with the view.
+  next: HashMap<ViewId, u64>,
+}
+
+impl NotificationIds {
+  /// Allocate the next wire id for `view`. `None` only on id-space
+  /// exhaustion — unreachable in practice (a page would have to mint one
+  /// notification per u64), but checked rather than wrapped so a recycled
+  /// id can never meet a stale dismissal. The caller drops the notice.
+  fn allocate(&mut self, view: ViewId) -> Option<u64> {
+    let counter = self.next.entry(view).or_insert(0);
+    let id = counter.checked_add(1)?;
+    *counter = id;
+    Some(id)
+  }
+
+  /// Forget `view`'s counter: the view is gone, so its ids can never be
+  /// correlated with anything again, and the per-view state stays bounded
+  /// with the rest.
+  fn forget(&mut self, view: ViewId) {
+    self.next.remove(&view);
+  }
+}
+
+/// The outcome of answering a held JavaScript dialog (see
+/// [`EngineDelegate::resolve_dialog`]).
+enum DialogResolve {
+  /// The decision was meaningful for the dialog's kind; it was answered
+  /// and removed.
+  Answered,
+  /// A dialog is held but the decision cannot express an answer for its
+  /// kind (see [`is_valid_dialog_decision`]): it stays held so the shell
+  /// can correct itself.
+  Refused,
+  /// Nothing was held under this id — stale, already answered, or
+  /// withdrawn by the engine.
+  Stale,
+}
+
 /// Map a Servo permission feature onto the protocol's [`Permission`].
 ///
 /// [`None`] for features the protocol does not model — push, MIDI, speaker,
@@ -356,11 +584,31 @@ pub(crate) struct EngineDelegate {
   /// per `(view, permission)` until `GrantPermission`/`RevokePermission`
   /// answers them or the view closes (see [`PermissionStore`]).
   pending_permissions: RefCell<PermissionStore<PermissionRequest>>,
-  /// Authentication requests from content awaiting the broker's answer,
-  /// held per `(view, (url, for_proxy))` until `SupplyCredentials`/
+  /// Authentication requests from content awaiting the broker's answer, held
+  /// per `(view, (url, for_proxy))` until `SupplyCredentials`/
   /// `CancelAuthentication` answers them or the view closes (see
   /// [`AuthenticationStore`]).
   pending_authentications: RefCell<AuthenticationStore<AuthenticationRequest>>,
+  /// JavaScript dialogs from content awaiting the broker's decision, held
+  /// per view until `DialogDecision` answers them, the engine withdraws
+  /// them (`hide_embedder_control`), or the view closes (see
+  /// [`DialogStore`]).
+  pending_dialogs: RefCell<DialogStore<EmbedderControl, EmbedderControlId>>,
+  /// The input-method control each view currently has shown, by view id.
+  /// Servo shows the control when an editable element takes focus and hides
+  /// it on blur; the map is how `hide_embedder_control` recognizes "this is
+  /// the input method" (and so which hide ends the composition context)
+  /// without guessing. Pruned when the view closes.
+  ime_controls: RefCell<HashMap<ViewId, EmbedderControlId>>,
+  /// Last-pushed back/forward availability per view (`(can_go_back,
+  /// can_go_forward)`), used to dedupe `Event::HistoryState` pushes: the
+  /// engine reports the same availability on every history change, and a
+  /// pushState loop or a multi-entry traversal must not flood the bounded
+  /// queue. Pruned when the view closes.
+  history_state: RefCell<HashMap<ViewId, (bool, bool)>>,
+  /// The next notification wire id to allocate per view (see
+  /// [`NotificationIds`]). Pruned when the view closes.
+  notification_ids: RefCell<NotificationIds>,
 }
 
 impl WebViewDelegate for EngineDelegate {
@@ -431,6 +679,15 @@ impl WebViewDelegate for EngineDelegate {
     }
   }
 
+  fn notify_history_changed(&self, webview: WebView, _entries: Vec<Url>, _current: usize) {
+    // The entry list itself is not broker material — availability is.
+    self.announce_history(&webview);
+  }
+
+  fn notify_traversal_complete(&self, webview: WebView, _traversal_id: TraversalId) {
+    self.announce_history(&webview);
+  }
+
   fn notify_media_session_event(&self, webview: WebView, event: MediaSessionEvent) {
     if let Some(id) = self.lookup(&webview) {
       match event {
@@ -451,6 +708,54 @@ impl WebViewDelegate for EngineDelegate {
         MediaSessionEvent::SetPositionState(_) => {}
       }
     }
+  }
+
+  fn show_console_message(&self, webview: WebView, level: ConsoleLogLevel, message: String) {
+    let Some(id) = self.lookup(&webview) else {
+      return;
+    };
+    // The message is content-supplied text and may carry anything the page
+    // printed, including secrets: log the level and size only, never the
+    // text. The event itself rides to the broker, which records it in the
+    // tab's bounded ring; shells present it where the user asked for
+    // console output (the console shell streams it to stdout).
+    let level = map_console_level(level);
+    log::debug!("view {id}: console {:?} message ({} bytes)", level, message.len());
+    self.push(Event::ConsoleMessage {
+      id,
+      level,
+      text: message,
+    });
+  }
+
+  fn show_notification(&self, webview: WebView, notification: Notification) {
+    let Some(id) = self.lookup(&webview) else {
+      // The callback raced with teardown (or named a view that never
+      // existed): there is nothing to correlate the notice with. A dropped
+      // notification blocks nothing — the page moves on either way.
+      log::warn!("dropping a notification from an unknown view");
+      return;
+    };
+    let Some(notification_id) = self.notification_ids.borrow_mut().allocate(id) else {
+      // Id-space exhaustion: drop rather than wrap, so a recycled id can
+      // never meet a stale dismissal (see `NotificationIds`).
+      log::warn!("view {id}: notification id space exhausted; dropping the notice");
+      return;
+    };
+    // Sparse log: ids and sizes only — the title and body are
+    // content-supplied text a page can mint at will, and they may carry
+    // anything (amplification precedent in `request_navigation`).
+    log::debug!(
+      "view {id}: notification {notification_id} requested ({} + {} bytes)",
+      notification.title.len(),
+      notification.body.len()
+    );
+    self.push(Event::NotificationRequested {
+      id,
+      notification_id,
+      title: notification.title,
+      body: notification.body,
+    });
   }
 
   fn notify_crashed(&self, webview: WebView, _reason: String, _backtrace: Option<String>) {
@@ -510,6 +815,26 @@ impl WebViewDelegate for EngineDelegate {
           forgotten_auth.len()
         );
       }
+      // Same for held dialogs: dropping each one resolves it through
+      // Servo's Drop semantics (alert acknowledged, confirm/prompt
+      // cancelled) — never a hang — and the broker is not told about a
+      // view that no longer exists.
+      let forgotten_dialogs = self.pending_dialogs.borrow_mut().forget_view(id);
+      if !forgotten_dialogs.is_empty() {
+        log::debug!("view {id}: dropped {} held dialog(s) on close", forgotten_dialogs.len());
+      }
+      // The view's input-method record: a closed view has no IME context,
+      // and there is nothing to announce about it. Drop it so the map stays
+      // bounded with the other per-view state.
+      self.ime_controls.borrow_mut().remove(&id);
+      // Availability for a dead view has nowhere to be reported; drop it
+      // so the map stays bounded with the other per-view state.
+      self.history_state.borrow_mut().remove(&id);
+      // Same for the view's notification id counter: its ids can never be
+      // correlated with anything again, and dropping them keeps the state
+      // bounded (ids are never reused while a view lives — see
+      // `NotificationIds`).
+      self.notification_ids.borrow_mut().forget(id);
     }
   }
 
@@ -562,7 +887,7 @@ impl WebViewDelegate for EngineDelegate {
     // requesting page is otherwise unaffected. The trait default (an empty
     // body) blocked popups by accident; this decides to. Opening them for
     // real needs an engine-requested-view protocol event plus shell UI to
-    // accept or refuse — a capability decision, not a seam fix.
+    // accept or refuse — a capability decision, not a seam fix (ADR-0016).
     if let Some(id) = self.lookup(&parent_webview) {
       log::debug!("view {id}: blocked window.open (the protocol has no engine-requested view)");
     }
@@ -638,11 +963,146 @@ impl WebViewDelegate for EngineDelegate {
       }
     }
   }
+
+  fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
+    // Two kinds of control ride this seam into rowser's policy: input
+    // methods (an editable element took focus — see `note_input_method_
+    // shown`) and script dialogs (`alert`/`confirm`/`prompt`). Every other
+    // control — select/color/file pickers, context menus, tooltips — is left
+    // to Servo's default: the catch-all drops it at scope end, exactly what
+    // the trait's empty-body default does.
+    if let EmbedderControl::InputMethod(input_method) = &control {
+      self.note_input_method_shown(&webview, input_method.id());
+      return;
+    }
+    let (kind, message, default_value) = match &control {
+      EmbedderControl::SimpleDialog(SimpleDialog::Alert(alert)) => {
+        (DialogKind::Alert, alert.message().to_owned(), String::new())
+      }
+      EmbedderControl::SimpleDialog(SimpleDialog::Confirm(confirm)) => {
+        (DialogKind::Confirm, confirm.message().to_owned(), String::new())
+      }
+      EmbedderControl::SimpleDialog(SimpleDialog::Prompt(prompt)) => (
+        DialogKind::Prompt,
+        prompt.message().to_owned(),
+        prompt.current_value().to_owned(),
+      ),
+      _ => return,
+    };
+    let Some(id) = self.lookup(&webview) else {
+      // The callback raced with teardown (or named a view that never
+      // existed): dropping the control resolves the dialog through
+      // Servo's Drop semantics (alert acknowledged, confirm/prompt
+      // cancelled) — never a hang — but there is nothing to correlate an
+      // answer with.
+      log::warn!("dropping a dialog from an unknown view");
+      return;
+    };
+    // Correlate before moving the control: `id()` borrows it. The wire id
+    // (`dialog_id`) is allocated per view, monotonic — Servo's own control
+    // id names engine internals and never crosses the seam.
+    let control_id = control.id();
+    match self.pending_dialogs.borrow_mut().hold(id, control_id, kind, control) {
+      HoldDialog::Held { dialog_id } => {
+        // Sparse log: kind and size only — the message is content-supplied
+        // text and may carry anything the page put there (amplification
+        // precedent in `request_navigation`).
+        log::debug!(
+          "view {id}: dialog {dialog_id} ({kind:?}, {} bytes) held for the shell",
+          message.len()
+        );
+        self.push(Event::DialogRequested {
+          id,
+          dialog_id,
+          kind,
+          message,
+          default_value,
+        });
+      }
+      HoldDialog::Refused(control) => {
+        // Overflow past the per-view cap: refuse rather than grow engine
+        // memory on behalf of a loop-calling page (see the cap's docs).
+        // The dropped control resolves through Servo's Drop semantics —
+        // alert acknowledged, confirm/prompt cancelled — never a hang.
+        log::warn!("view {id}: at the held-dialog cap; refusing a {kind:?} dialog");
+        drop(control);
+      }
+    }
+  }
+
+  fn hide_embedder_control(&self, webview: WebView, control_id: EmbedderControlId) {
+    // The engine withdrew a control. For the view's shown input method that
+    // means the focused editable element blurred: the composition context
+    // ends. Match the stored control id so a stale hide for some other
+    // control cannot end a live context.
+    let Some(id) = self.lookup(&webview) else {
+      return;
+    };
+    let is_input_method = self.ime_controls.borrow().get(&id) == Some(&control_id);
+    if is_input_method {
+      self.ime_controls.borrow_mut().remove(&id);
+      log::debug!("view {id}: editable element blurred; ending the input-method context");
+      self.push(Event::ImeContext { id, focused: false });
+      return;
+    }
+    // For a held dialog, withdrawal means its context is gone (navigation
+    // destroyed it, or Servo hid the control): no answer is coming or
+    // needed — the dialog's own Drop semantics have resolved it. Forget it
+    // and tell the broker so shells drop any UI they raised for it. Every
+    // other control was never held, so there is nothing to do.
+    if let Some((dialog_id, control)) = self.pending_dialogs.borrow_mut().hide(id, control_id) {
+      log::debug!("view {id}: dialog {dialog_id} withdrawn by the engine");
+      drop(control); // Resolves through Servo's Drop semantics (see `hold`).
+      self.push(Event::DialogDismissed { id, dialog_id });
+    }
+  }
 }
 
 impl EngineDelegate {
   fn lookup(&self, webview: &WebView) -> Option<ViewId> {
     self.id_by_view.borrow().get(&webview.id()).copied()
+  }
+
+  /// Record that the engine showed an input-method control for `webview`
+  /// and announce the focus transition to the broker. Servo shows the
+  /// control when an editable element takes focus; a repeat while already
+  /// focused updates the stored control id but announces nothing — the
+  /// shell's IME context is state, and only transitions change it.
+  fn note_input_method_shown(&self, webview: &WebView, control_id: EmbedderControlId) {
+    let Some(id) = self.lookup(webview) else {
+      // The callback raced with teardown (or named a view that never
+      // existed): nothing to correlate the context with.
+      return;
+    };
+    let was_focused = self.ime_controls.borrow_mut().insert(id, control_id).is_some();
+    if !was_focused {
+      log::debug!("view {id}: editable element focused; offering the input method");
+      self.push(Event::ImeContext { id, focused: true });
+    }
+  }
+
+  /// Report a view's current back/forward availability to the broker,
+  /// deduplicated against the last push. History changes fire this often —
+  /// every same-document navigation and traversal step notifies — but the
+  /// UI only cares about transitions, so unchanged repeats are suppressed
+  /// at the source rather than flooding the bounded queue.
+  fn announce_history(&self, webview: &WebView) {
+    let Some(id) = self.lookup(webview) else {
+      return;
+    };
+    let state = (webview.can_go_back(), webview.can_go_forward());
+    {
+      let mut last = self.history_state.borrow_mut();
+      if last.get(&id) == Some(&state) {
+        return;
+      }
+      last.insert(id, state);
+    }
+    self.push(Event::HistoryState {
+      id,
+      can_go_back: state.0,
+      can_go_forward: state.1,
+    });
   }
 
   fn push(&self, ev: Event) {
@@ -705,6 +1165,55 @@ impl EngineDelegate {
     }
     answered
   }
+
+  /// Answer a held JavaScript dialog with the broker's decision. The
+  /// kind rules live in [`is_valid_dialog_decision`]: an invalid decision
+  /// leaves the dialog held (peek before pop), a stale id changes nothing.
+  /// The prompt text was validated at the broker's edge and is re-checked
+  /// on receipt in `handle_command`; here it only travels to the control.
+  fn resolve_dialog(&self, view: ViewId, dialog_id: u64, accepted: bool, text: Option<String>) -> DialogResolve {
+    // Peek the kind before popping: an invalid decision must leave the
+    // dialog held, and popping first would force a re-hold or lose it.
+    let Some(kind) = self.pending_dialogs.borrow().peek_kind(view, dialog_id) else {
+      return DialogResolve::Stale;
+    };
+    if !is_valid_dialog_decision(kind, accepted, text.as_deref()) {
+      return DialogResolve::Refused;
+    }
+    // Take the control outside the store, as `resolve_permissions` does.
+    let Some(control) = self.pending_dialogs.borrow_mut().remove(view, dialog_id) else {
+      // Unreachable: the peek above found the dialog and nothing between
+      // the two borrows can take it (Servo's API is single-threaded).
+      return DialogResolve::Stale;
+    };
+    match control {
+      EmbedderControl::SimpleDialog(SimpleDialog::Alert(alert)) => {
+        // Validity already guaranteed `accepted`: an alert has no Cancel.
+        alert.confirm();
+      }
+      EmbedderControl::SimpleDialog(SimpleDialog::Confirm(confirm)) => {
+        if accepted {
+          confirm.confirm();
+        } else {
+          confirm.dismiss();
+        }
+      }
+      EmbedderControl::SimpleDialog(SimpleDialog::Prompt(mut prompt)) => {
+        if accepted {
+          // Validity guaranteed the text is present; `unwrap_or_default`
+          // only keeps this total — the empty-answer branch was refused
+          // above, never reached with a fabricated value.
+          prompt.set_current_value(text.as_deref().unwrap_or_default());
+          prompt.confirm();
+        } else {
+          prompt.dismiss();
+        }
+      }
+      // Unreachable: only dialogs are ever held.
+      other => drop(other),
+    }
+    DialogResolve::Answered
+  }
 }
 
 /// Servo's process-level delegate. The crate default (`DefaultServoDelegate`)
@@ -724,6 +1233,15 @@ impl ServoDelegate for EngineErrorDelegate {
       }
       other => log::error!("servo reported an engine error: {other:?}"),
     }
+  }
+
+  fn show_notification(&self, _notification: Notification) {
+    // A service worker can raise a notification with no view to attribute
+    // it to; this seam's notification event names a view, so the notice
+    // cannot ride it. Logged rather than swallowed — the same reason this
+    // delegate exists — and without the payload: title and body are
+    // content-supplied text.
+    log::debug!("an uncorrelated notification arrived (no view to attribute it to); dropped");
   }
 }
 
@@ -746,6 +1264,22 @@ fn map_playback_state(state: MediaSessionPlaybackState) -> PlaybackState {
     MediaSessionPlaybackState::None_ => PlaybackState::None,
     MediaSessionPlaybackState::Playing => PlaybackState::Playing,
     MediaSessionPlaybackState::Paused => PlaybackState::Paused,
+  }
+}
+
+/// Map Servo's console log level onto the protocol's [`ConsoleLevel`]. The
+/// two enums mirror each other (the workspace keeps its own wire copy so no
+/// crate outside this module names a Servo type), variant for variant.
+fn map_console_level(level: ConsoleLogLevel) -> ConsoleLevel {
+  match level {
+    ConsoleLogLevel::Log => ConsoleLevel::Log,
+    ConsoleLogLevel::Debug => ConsoleLevel::Debug,
+    ConsoleLogLevel::Info => ConsoleLevel::Info,
+    ConsoleLogLevel::Warn => ConsoleLevel::Warn,
+    ConsoleLogLevel::Error => ConsoleLevel::Error,
+    ConsoleLogLevel::Trace => ConsoleLevel::Trace,
+    ConsoleLogLevel::Dir => ConsoleLevel::Dir,
+    ConsoleLogLevel::Table => ConsoleLevel::Table,
   }
 }
 
@@ -821,6 +1355,10 @@ pub fn run(
     pending_input: RefCell::new(HashMap::new()),
     pending_permissions: RefCell::new(PermissionStore::default()),
     pending_authentications: RefCell::new(AuthenticationStore::default()),
+    pending_dialogs: RefCell::new(DialogStore::default()),
+    ime_controls: RefCell::new(HashMap::new()),
+    history_state: RefCell::new(HashMap::new()),
+    notification_ids: RefCell::new(NotificationIds::default()),
   });
 
   // broker ViewId -> the surface (context + webview) serving it. Each view
@@ -1199,13 +1737,26 @@ fn handle_command(
       }
     }
     Command::GoBack { id } => {
-      if let Some(surface) = views.get(&id).filter(|surface| surface.webview.can_go_back()) {
-        surface.webview.go_back(1);
+      // Step when a step exists; otherwise re-report current availability
+      // so a stale UI resyncs (the dedup in `announce_history` keeps repeat
+      // clicks silent). An unknown view produces nothing, mirroring
+      // `Reload`.
+      match views.get(&id) {
+        Some(surface) if surface.webview.can_go_back() => {
+          surface.webview.go_back(1);
+        }
+        Some(surface) => delegate.announce_history(&surface.webview),
+        None => {}
       }
     }
     Command::GoForward { id } => {
-      if let Some(surface) = views.get(&id).filter(|surface| surface.webview.can_go_forward()) {
-        surface.webview.go_forward(1);
+      // See `GoBack`: step when possible, resync availability when not.
+      match views.get(&id) {
+        Some(surface) if surface.webview.can_go_forward() => {
+          surface.webview.go_forward(1);
+        }
+        Some(surface) => delegate.announce_history(&surface.webview),
+        None => {}
       }
     }
     Command::Reload { id } => {
@@ -1273,6 +1824,18 @@ fn handle_command(
           forgotten_auth.len()
         );
       }
+      // Same for the view's held dialogs: dropping each one resolves it
+      // through Servo's Drop semantics (alert acknowledged, confirm/prompt
+      // cancelled — see `notify_closed`).
+      let forgotten_dialogs = delegate.pending_dialogs.borrow_mut().forget_view(id);
+      if !forgotten_dialogs.is_empty() {
+        log::debug!("view {id}: dropped {} held dialog(s) on close", forgotten_dialogs.len());
+      }
+      // And the view's input-method record, availability record, and
+      // notification id counter, so the per-view state stays bounded.
+      delegate.ime_controls.borrow_mut().remove(&id);
+      delegate.history_state.borrow_mut().remove(&id);
+      delegate.notification_ids.borrow_mut().forget(id);
       if let Some(webview_id) = remove_view(views, id_by_view, id) {
         // The driver's interaction target may be the view being closed; it
         // can no longer be selected once gone.
@@ -1303,9 +1866,9 @@ fn handle_command(
             surface.webview.notify_input_event(servo_event);
           }
           None => {
-            // Unmappable (unknown button code, unparseable key string): the
-            // broker should not produce these; drop rather than forward
-            // something approximated.
+            // Unmappable (unknown button code, unparseable key string,
+            // over-long IME text): the broker should not produce these;
+            // drop rather than forward something approximated.
             log::debug!("dropped an unmappable input event for view {id}");
           }
         }
@@ -1370,12 +1933,53 @@ fn handle_command(
         log::info!("view {id}: cancelled authentication; answered {answered} request(s)");
       }
     }
+    // The broker answered a JavaScript dialog content raised: accept or
+    // cancel the held dialog, carrying the submitted text for a prompt.
+    // Neither the message nor the answer text is ever logged — both are
+    // untrusted text (amplification precedent in `request_navigation`);
+    // only the adapter-allocated dialog id is safe to name.
+    Command::DialogDecision {
+      id,
+      dialog_id,
+      accepted,
+      text,
+    } => {
+      // Untrusted at receipt like every field crossing the seam: an
+      // over-long prompt answer is dropped with a sparse log — never
+      // truncated into a wrong answer (refuse-not-clamp, same posture as
+      // `is_valid_credentials` above). The broker validates before sending,
+      // so this guard only ever fires on a broker bug.
+      if text
+        .as_ref()
+        .is_some_and(|text| !browser_protocol::is_valid_prompt_text(text))
+      {
+        log::warn!(
+          "view {id}: dropped prompt answer over {} bytes",
+          browser_protocol::MAX_PROMPT_TEXT_LEN
+        );
+      } else {
+        match delegate.resolve_dialog(id, dialog_id, accepted, text) {
+          DialogResolve::Answered => {
+            log::info!("view {id}: answered dialog {dialog_id}");
+          }
+          DialogResolve::Refused => {
+            log::warn!(
+              "view {id}: refused the decision for dialog {dialog_id} (its kind cannot express it); left held"
+            );
+          }
+          DialogResolve::Stale => {
+            log::debug!("view {id}: dialog decision found nothing pending");
+          }
+        }
+      }
+    }
   }
 }
 
 /// Translate a protocol input event into Servo's. `None` when the event
-/// cannot be represented (unknown button code, unparseable key string):
-/// the caller drops those rather than inventing an approximation.
+/// cannot be represented (unknown button code, unparseable key string,
+/// over-long IME text): the caller drops those rather than inventing an
+/// approximation.
 fn servo_input_event(event: &browser_protocol::InputEvent) -> Option<ServoInputEvent> {
   match event {
     browser_protocol::InputEvent::Key {
@@ -1444,6 +2048,32 @@ fn servo_input_event(event: &browser_protocol::InputEvent) -> Option<ServoInputE
         page_point(*x, *y),
         Modifiers::default(),
       )))
+    }
+    browser_protocol::InputEvent::Ime(ime) => {
+      // IME text is user-typed content like a prompt answer: bounded at
+      // every hop, refuse rather than truncate (truncating a preedit or
+      // commit would hand the page wrong text).
+      let bounded = match ime {
+        browser_protocol::ImeEvent::Composition { text, .. } | browser_protocol::ImeEvent::Commit(text) => {
+          browser_protocol::is_valid_ime_text(text)
+        }
+        browser_protocol::ImeEvent::Dismissed => true,
+      };
+      if !bounded {
+        return None;
+      }
+      Some(ServoInputEvent::Ime(match ime {
+        browser_protocol::ImeEvent::Composition { state, text } => ServoImeEvent::Composition(CompositionEvent {
+          state: match state {
+            browser_protocol::ImeCompositionState::Start => CompositionState::Start,
+            browser_protocol::ImeCompositionState::Update => CompositionState::Update,
+            browser_protocol::ImeCompositionState::End => CompositionState::End,
+          },
+          data: text.clone(),
+        }),
+        browser_protocol::ImeEvent::Commit(text) => ServoImeEvent::Commit(text.clone()),
+        browser_protocol::ImeEvent::Dismissed => ServoImeEvent::Dismissed,
+      }))
     }
   }
 }

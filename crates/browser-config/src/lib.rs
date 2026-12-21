@@ -128,7 +128,7 @@ pub const FEATURES: &[Feature] = &[
   Feature {
     key: "permissions.brokered",
     label: "Brokered permissions",
-    description: "Route geolocation, camera, microphone, clipboard and \
+    description: "Route geolocation, camera, microphone and \
             notification grants through the broker instead of granting directly.",
     tier: RiskTier::Security,
     default: true,

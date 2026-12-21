@@ -210,11 +210,11 @@ This section records rowser-side and platform status only.
 - Automation is declared and gated; frame capture is served over the request's
   reply channel, with Servo's WebDriver server available behind
   `--webdriver-port` (ADR-0006); no CDP-style DOM or network surface yet. A
-  driver session attaches to a page that is already open — `NewSession` never
-  creates one (EG-09 in [engine-gaps.md](../reference/engine-gaps.md)) — and
-  only the windowed mode keeps a browser alive long enough for one; the
-  short-lived modes and the candidate keep-alive fix are documented in
-  [cli.md](../reference/cli.md).
+  driver session attaches to a page that is already open — upstream,
+  `NewSession` never creates one (EG-09 in [engine-gaps.md](../reference/engine-gaps.md))
+  — so every mode keeps a browser alive for the driver; `NewWindow` stays
+  refused (view ids belong to the broker's allocation). Per-mode session
+  lifecycles are documented in [cli.md](../reference/cli.md).
 - Media playback is opt-in only — the `media` cargo feature switches Servo
   from its dummy backend (silent no-op; the default) to its GStreamer stack,
   unverified on hardware (specified in [Media delegation](#media-delegation)

@@ -2,10 +2,16 @@
 
 Goal: teach rowser a new capability that content can request and the user
 decides — a new variant of `browser_protocol::Permission`, alongside
-`Geolocation`, `ClipboardRead`, `Camera`, `Microphone`, and `Notifications`.
+`Geolocation`, `Camera`, `Microphone`, and `Notifications`.
 The broker is variant-agnostic: it records requests, pending decisions, and
 grants for any `Permission` value, so adding a permission is contract +
 surface work, not policy surgery.
+
+The list stays small on purpose: a capability joins it only when the engine
+seam can enforce it. `ClipboardRead` was dropped for exactly that reason —
+Servo's permission feature list has no clipboard entry and the engine builds
+without Servo's clipboard support, so a grant could never reach an OS
+clipboard there; a permission that cannot do its job is worse than none.
 
 The runtime flow the steps below wire up — content can only ever ask; the
 broker records, the user decides, and the outcome travels back over the same
