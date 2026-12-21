@@ -44,6 +44,57 @@ fn keys_become_servo_keyboard_events() {
   }
 }
 
+/// Named keys the engine routes editing through (Enter, Backspace, Tab)
+/// parse on both press and release, so a focused field hears its full key
+/// cycle instead of an orphaned release.
+#[test]
+fn named_editing_keys_parse_on_both_sides() {
+  for name in ["Enter", "Backspace", "Tab"] {
+    let key = servo_input_event(&browser_protocol::InputEvent::Key {
+      key: name.to_string(),
+      pressed: true,
+      modifiers: 0,
+      repeat: false,
+    })
+    .unwrap_or_else(|| panic!("{name} press must parse"));
+    match key {
+      ServoInputEvent::Keyboard(keyboard) => {
+        assert_eq!(keyboard.event.state, KeyState::Down);
+        assert_eq!(keyboard.event.key.to_string(), name);
+      }
+      other => panic!("unexpected: {other:?}"),
+    }
+    let key = servo_input_event(&browser_protocol::InputEvent::Key {
+      key: name.to_string(),
+      pressed: false,
+      modifiers: 0,
+      repeat: false,
+    })
+    .unwrap_or_else(|| panic!("{name} release must parse"));
+    match key {
+      ServoInputEvent::Keyboard(keyboard) => assert_eq!(keyboard.event.state, KeyState::Up),
+      other => panic!("unexpected: {other:?}"),
+    }
+  }
+}
+
+/// Control characters are not key strings: keyboard-types rejects them, so
+/// the adapter drops them rather than inventing an approximation. The shell
+/// is expected to send named spellings for these keys (see shell-iced's
+/// `key_to_protocol`); this pins the drop side of the contract.
+#[test]
+fn control_character_key_strings_are_dropped() {
+  for bad in ["\r", "\n", "\t", "\u{8}", "\u{7}"] {
+    let event = servo_input_event(&browser_protocol::InputEvent::Key {
+      key: bad.to_string(),
+      pressed: true,
+      modifiers: 0,
+      repeat: false,
+    });
+    assert!(event.is_none(), "{bad:?} must not map to a Servo event");
+  }
+}
+
 /// The protocol's button codes map to Servo's buttons (0 primary, 1
 /// auxiliary, 2 secondary) and `pressed` to the action; the point is the
 /// protocol page coordinate cast into page pixels.
@@ -95,12 +146,14 @@ fn pointer_movement_becomes_a_servo_mouse_move() {
   }
 }
 
-/// Wheel deltas keep their unit (line vs pixel) and axis; z is always
-/// zero on this path (no depth axis), and the point is the page
-/// coordinate. The modifiers passed to Servo are empty: the broker's
-/// input path carries none (see the comment in [`servo_input_event`]).
+/// Wheel deltas keep their axis and point; line deltas are scaled to
+/// pixels (matching Servo's own winit embedder, which multiplies by 76)
+/// while the mode tag mirrors the wire flag one-for-one. z is always zero
+/// on this path (no depth axis). The modifiers passed to Servo are empty:
+/// the broker's input path carries none (see the comment in
+/// [`servo_input_event`]).
 #[test]
-fn wheel_deltas_keep_their_units_and_point() {
+fn wheel_deltas_scale_lines_and_keep_their_point() {
   let lines = servo_input_event(&browser_protocol::InputEvent::Scroll {
     x: 3.0,
     y: 4.0,
@@ -114,8 +167,8 @@ fn wheel_deltas_keep_their_units_and_point() {
       assert_eq!(
         wheel.delta,
         WheelDelta {
-          x: -1.0,
-          y: 2.5,
+          x: -76.0,
+          y: 190.0,
           z: 0.0,
           mode: WheelMode::DeltaLine
         }
@@ -134,7 +187,18 @@ fn wheel_deltas_keep_their_units_and_point() {
   })
   .expect("wheel");
   match pixels {
-    ServoInputEvent::Wheel(wheel) => assert_eq!(wheel.delta.mode, WheelMode::DeltaPixel),
+    ServoInputEvent::Wheel(wheel) => {
+      // Pixel deltas pass through unscaled.
+      assert_eq!(
+        wheel.delta,
+        WheelDelta {
+          x: 0.0,
+          y: -1.5,
+          z: 0.0,
+          mode: WheelMode::DeltaPixel
+        }
+      );
+    }
     other => panic!("unexpected: {other:?}"),
   }
 }
@@ -646,4 +710,106 @@ fn notification_id_exhaustion_is_refused_not_wrapped() {
   assert_eq!(ids.allocate(1), None, "exhaustion refuses rather than wraps");
   // Other views are unaffected.
   assert_eq!(ids.allocate(2), Some(1));
+}
+
+// --- Context-menu mapping policy (see `map_context_menu_item`,
+// `map_context_menu_action`, and `servo_context_menu_action` in `super`) ---
+
+/// Every Servo action the protocol models maps to its counterpart — the
+/// two names that differ ("view" vs "tab") included — while the editing
+/// actions map to `None`: a menu item that cannot do its job (no clipboard
+/// seam) must not be drawn, and its item is filtered where the menu is
+/// announced.
+#[test]
+fn context_menu_actions_map_both_directions() {
+  assert_eq!(
+    map_context_menu_action(servo::ContextMenuAction::GoBack),
+    Some(browser_protocol::ContextMenuAction::GoBack)
+  );
+  assert_eq!(
+    map_context_menu_action(servo::ContextMenuAction::GoForward),
+    Some(browser_protocol::ContextMenuAction::GoForward)
+  );
+  assert_eq!(
+    map_context_menu_action(servo::ContextMenuAction::Reload),
+    Some(browser_protocol::ContextMenuAction::Reload)
+  );
+  assert_eq!(
+    map_context_menu_action(servo::ContextMenuAction::CopyLink),
+    Some(browser_protocol::ContextMenuAction::CopyLink)
+  );
+  // The two name-mismatched pairs: Servo says "view", the protocol "tab".
+  assert_eq!(
+    map_context_menu_action(servo::ContextMenuAction::OpenLinkInNewWebView),
+    Some(browser_protocol::ContextMenuAction::OpenLinkInNewTab)
+  );
+  assert_eq!(
+    map_context_menu_action(servo::ContextMenuAction::CopyImageLink),
+    Some(browser_protocol::ContextMenuAction::CopyImageLink)
+  );
+  assert_eq!(
+    map_context_menu_action(servo::ContextMenuAction::OpenImageInNewView),
+    Some(browser_protocol::ContextMenuAction::OpenImageInNewTab)
+  );
+
+  for action in [
+    servo::ContextMenuAction::Cut,
+    servo::ContextMenuAction::Copy,
+    servo::ContextMenuAction::Paste,
+    servo::ContextMenuAction::SelectAll,
+  ] {
+    assert_eq!(
+      map_context_menu_action(action),
+      None,
+      "{action:?} must be filtered: no clipboard seam in this build"
+    );
+  }
+
+  // The reverse mapping is total over the wire actions and lands on the
+  // same engine action each came from — a round-trip through both maps.
+  let wire = [
+    browser_protocol::ContextMenuAction::GoBack,
+    browser_protocol::ContextMenuAction::GoForward,
+    browser_protocol::ContextMenuAction::Reload,
+    browser_protocol::ContextMenuAction::CopyLink,
+    browser_protocol::ContextMenuAction::OpenLinkInNewTab,
+    browser_protocol::ContextMenuAction::CopyImageLink,
+    browser_protocol::ContextMenuAction::OpenImageInNewTab,
+  ];
+  for action in wire {
+    let back = servo_context_menu_action(action);
+    assert_eq!(map_context_menu_action(back), Some(action));
+  }
+}
+
+/// A menu item maps to its wire shape — label, mapped action, and the
+/// enabled bit verbatim — a separator passes through as-is, and an item
+/// carrying an editing action is dropped rather than drawn.
+#[test]
+fn context_menu_items_map_with_editing_actions_dropped() {
+  let back = servo::ContextMenuItem::Item {
+    label: "Back".to_string(),
+    action: servo::ContextMenuAction::GoBack,
+    enabled: false,
+  };
+  assert_eq!(
+    map_context_menu_item(&back),
+    Some(browser_protocol::ContextMenuItem::Item {
+      label: "Back".to_string(),
+      action: browser_protocol::ContextMenuAction::GoBack,
+      enabled: false,
+    })
+  );
+
+  let copy = servo::ContextMenuItem::Item {
+    label: "Copy".to_string(),
+    action: servo::ContextMenuAction::Copy,
+    enabled: true,
+  };
+  assert_eq!(map_context_menu_item(&copy), None, "an editing item is dropped");
+
+  assert_eq!(
+    map_context_menu_item(&servo::ContextMenuItem::Separator),
+    Some(browser_protocol::ContextMenuItem::Separator)
+  );
 }

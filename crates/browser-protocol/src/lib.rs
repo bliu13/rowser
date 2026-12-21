@@ -120,6 +120,40 @@ pub enum Command {
     accepted: bool,
     text: Option<String>,
   },
+  /// Resolve the view's context menu with one of the engine's actions
+  /// (the selection the shell's menu was drawn from — the engine knows the
+  /// full set and validates it). `menu_id` must name a menu the engine
+  /// still holds for this view; an unknown view or a stale id produces
+  /// nothing — the engine logs it sparsely, without the payload.
+  ContextMenuAction {
+    id: ViewId,
+    menu_id: u64,
+    action: ContextMenuAction,
+  },
+  /// Dismiss the view's context menu with no selection — what closing the
+  /// menu or clicking away communicates. Correlated like
+  /// [`Command::ContextMenuAction`]; a stale id produces nothing.
+  ContextMenuDismissed {
+    id: ViewId,
+    menu_id: u64,
+  },
+}
+
+/// The actions a context menu can carry, mirroring Servo's embedder set
+/// minus the editing actions (copy/cut/paste/select-all) that need a
+/// clipboard seam this build does not have yet — those items are filtered
+/// out where the menu is drawn. The engine owns which actions apply (its
+/// own list can differ by release); the broker validates membership and
+/// the engine re-checks on receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextMenuAction {
+  GoBack,
+  GoForward,
+  Reload,
+  CopyLink,
+  OpenLinkInNewTab,
+  CopyImageLink,
+  OpenImageInNewTab,
 }
 
 /// Content -> Broker events.
@@ -132,6 +166,24 @@ pub enum Event {
   TitleChanged {
     id: ViewId,
     title: String,
+  },
+  /// A view's status text changed, as set by `window.status` or a link
+  /// hover. The classic embedder signal the shells show as a status line.
+  /// An empty string means the page set no status text (the engine's
+  /// "no status" unwrap, like [`Event::TitleChanged`]'s); the text is
+  /// content-supplied and bounded like every other string here — never
+  /// echo it into logs.
+  StatusTextChanged {
+    id: ViewId,
+    text: String,
+  },
+  /// A view's fullscreen state changed, as requested by content (a video
+  /// going fullscreen) or driven by the shell. Servo forwards the engine's
+  /// signal unconditionally; the bool is the whole truth — Servo exposes no
+  /// "is fullscreen" getter to query afterwards. False is the rest state.
+  FullscreenChanged {
+    id: ViewId,
+    fullscreen: bool,
   },
   LoadState {
     id: ViewId,
@@ -280,9 +332,44 @@ pub enum Event {
     id: ViewId,
     handle: Option<FrameHandle>,
   },
+  /// The engine opened a context menu over the view (a right-click on web
+  /// content). `menu_id` is allocated per view, monotonic — like
+  /// [`Event::DialogRequested`]'s `dialog_id` it is meaningful only
+  /// alongside `id`, and lets a shell refuse to act on a stale menu (the
+  /// engine replaces an open menu with the newest one). The item labels
+  /// are engine-authored (page titles and URLs among them) and bounded by
+  /// the same ceiling as every other string here — they ride stdout and the
+  /// status surfaces where the user reads them, never a log line.
+  ContextMenuOpened {
+    id: ViewId,
+    menu_id: u64,
+    items: Vec<ContextMenuItem>,
+  },
+  /// The engine withdrew the view's context menu before the shell answered
+  /// (navigation destroyed it, or a newer menu replaced it). No answer is
+  /// coming and none is needed; shells forget any UI they raised for it, and
+  /// a late decision for this id finds nothing held and changes nothing.
+  ContextMenuDismissed {
+    id: ViewId,
+    menu_id: u64,
+  },
   Crashed {
     id: ViewId,
   },
+}
+
+/// One entry of a context menu, as drawn by the shell. `label` is
+/// engine-authored text; `action` names what selecting it does (see
+/// [`ContextMenuAction`]); `enabled` is false for an action the engine
+/// cannot take right now (Servo disables back/forward by availability).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextMenuItem {
+  Item {
+    label: String,
+    action: ContextMenuAction,
+    enabled: bool,
+  },
+  Separator,
 }
 
 // `Progress(f32)` rules out `Eq`: floats are not equatable by trait.

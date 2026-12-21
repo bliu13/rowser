@@ -28,6 +28,7 @@ status summary is [architecture.md §Known gaps](../explanation/architecture.md#
 | EG-13 | storage | Single directory seam: cache cannot be separated from persistent state in the pinned release | unreleased on main |
 | EG-14 | content | No embedder download seam: `<a download>` and attachment responses have no path to the user | [servo/servo#40210](https://github.com/servo/servo/issues/40210), open |
 | EG-15 | print | No embedder print API; there is no seam to build a print or PDF flow on | not filed — ask recommended |
+| EG-16 | automation | No DevTools surface: inspect tooling has no seam to build on | not filed — ask recommended |
 
 ## Lifecycle
 
@@ -353,3 +354,26 @@ status summary is [architecture.md §Known gaps](../explanation/architecture.md#
   exist in the pinned release. Defer until the engine grows the seam.
 - **Upstream:** not filed — a tracker search of servo/servo surfaced no
   embedder print API ask; filing one is the recommended next step.
+
+### EG-16 — No DevTools surface: inspect tooling has no seam to build on
+
+- **Area:** automation
+- **Observed:** verified 2026-12-20 against Servo 0.9 (crates.io release).
+  Source-verified in the pinned release: the embedder crate exposes no
+  DevTools surface at all — no inspector protocol, no DOM tree query, no
+  console-history accessor, no delegate hook that would carry any of them.
+  The WebDriver seam (EG-09's area) speaks the W3C driver protocol only;
+  Servo's own remote-debugging work is not part of the crates.io release.
+- **Impact:** rowser cannot offer Chrome/Firefox-style "inspect element", a
+  DOM panel, or a DevTools console history: the engine has no seam through
+  which any of that could reach an embedder UI. Console output does cross
+  the seam as events (`show_console_message`), but that is a live firehose,
+  not a queryable history.
+- **Build-around:** none worth building — reimplementing DOM traversal or
+  a protocol over the paint pipeline would fork engine behaviour at the
+  layer users most rely on DevTools for. Defer until the engine grows the
+  seam.
+- **Upstream:** not filed — file an ask (embedder-facing inspector
+  protocol) before building around it; the WebDriver protocol already
+  carries element-level commands, so a scoped first step may be a
+  WebDriver-extension ask rather than a new protocol.

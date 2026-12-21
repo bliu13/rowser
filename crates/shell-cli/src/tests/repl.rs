@@ -949,6 +949,34 @@ fn tabs_listing_renders_album_and_missing_state_tags() {
   assert!(!message.contains('['), "{message}");
 }
 
+/// The listing appends a `[status: ...]` fragment only when the page set
+/// status text, and clears it when the page empties it again (the same
+/// present-only-when-reported rule as the media summary).
+#[test]
+fn tabs_listing_renders_reported_status_text() {
+  let (mut shell, _commands, events_tx) = shell_with_tab();
+  events_tx
+    .send(browser_protocol::Event::StatusTextChanged {
+      id: 0,
+      text: "https://hover.example/".into(),
+    })
+    .expect("inject event");
+  shell.pump_events();
+  let (_, message) = execute(&mut shell, ReplCommand::Tabs);
+  assert!(message.contains("[status: https://hover.example/]"), "{message}");
+
+  // A cleared status returns the tab to its plain line.
+  events_tx
+    .send(browser_protocol::Event::StatusTextChanged {
+      id: 0,
+      text: String::new(),
+    })
+    .expect("inject event");
+  shell.pump_events();
+  let (_, message) = execute(&mut shell, ReplCommand::Tabs);
+  assert!(!message.contains("[status:"), "{message}");
+}
+
 #[test]
 fn unknown_tabs_are_reported_precisely() {
   let (mut shell, _commands, _events_tx) = shell_with_tab();
@@ -985,4 +1013,198 @@ fn help_shows_the_usage() {
   assert!(message.contains("open <url>"), "{message}");
   assert!(message.contains("dialog <id> <n> ok"), "{message}");
   assert!(message.contains("quit"), "{message}");
+}
+
+#[test]
+fn menu_commands_parse_their_grammar() {
+  use browser_protocol::ContextMenuAction;
+  assert_eq!(
+    parsed("menu 2"),
+    Some(ReplCommand::Menu {
+      id: 2,
+      choice: MenuChoice::List
+    })
+  );
+  assert_eq!(
+    parsed("menu 2 cancel"),
+    Some(ReplCommand::Menu {
+      id: 2,
+      choice: MenuChoice::Dismiss
+    })
+  );
+  assert_eq!(
+    parsed("menu 2 openimage"),
+    Some(ReplCommand::Menu {
+      id: 2,
+      choice: MenuChoice::Select(ContextMenuAction::OpenImageInNewTab),
+    })
+  );
+}
+
+#[test]
+fn menu_grammar_refuses_what_it_cannot_answer() {
+  // No tab id at all.
+  assert!(rejected("menu").contains("usage"));
+  // A non-numeric id.
+  assert!(rejected("menu zero").contains("tab id"));
+  // An action word the menu does not carry — the error names every one.
+  let message = rejected("menu 2 sideways");
+  assert!(message.contains("not a menu action"), "{message}");
+  for word in [
+    "back",
+    "forward",
+    "reload",
+    "copylink",
+    "openlink",
+    "copyimage",
+    "openimage",
+  ] {
+    assert!(message.contains(word), "the error names {word}: {message}");
+  }
+  // A second word after the action.
+  assert!(rejected("menu 2 back now").contains("usage"));
+}
+
+/// The two directions of the action vocabulary must not drift apart: every
+/// action round-trips through its console name, and the names are distinct.
+#[test]
+fn menu_actions_round_trip() {
+  let all = [
+    browser_protocol::ContextMenuAction::GoBack,
+    browser_protocol::ContextMenuAction::GoForward,
+    browser_protocol::ContextMenuAction::Reload,
+    browser_protocol::ContextMenuAction::CopyLink,
+    browser_protocol::ContextMenuAction::OpenLinkInNewTab,
+    browser_protocol::ContextMenuAction::CopyImageLink,
+    browser_protocol::ContextMenuAction::OpenImageInNewTab,
+  ];
+  let mut names: Vec<&str> = Vec::new();
+  for action in all {
+    let name = menu_action_name(action);
+    assert!(!name.is_empty());
+    assert_eq!(parse_menu_action(name), Ok(action));
+    names.push(name);
+  }
+  names.sort_unstable();
+  names.dedup();
+  assert_eq!(names.len(), all.len(), "action names must be distinct");
+}
+
+/// The `menu` command end to end: the listing renders the engine's labels,
+/// a selection rides as `ContextMenuAction`, a dismissal rides as
+/// `ContextMenuDismissed`, and every outcome — including the refusals a
+/// user can act on — is named. Labels never ride a log line; the reply may
+/// carry them, which is why it is not one.
+#[test]
+fn menu_commands_drive_the_broker() {
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (to_engine_tx, commands) = crossbeam_channel::unbounded();
+  let ev = browser_protocol::Event::ContextMenuOpened {
+    id: 0,
+    menu_id: 8,
+    items: vec![
+      browser_protocol::ContextMenuItem::Item {
+        label: "Open image in new tab".into(),
+        action: browser_protocol::ContextMenuAction::OpenImageInNewTab,
+        enabled: true,
+      },
+      browser_protocol::ContextMenuItem::Item {
+        label: "Back".into(),
+        action: browser_protocol::ContextMenuAction::GoBack,
+        enabled: false,
+      },
+      browser_protocol::ContextMenuItem::Separator,
+    ],
+  };
+  events_tx.send(ev).expect("inject event");
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let mut shell = ConsoleShell::with_channels(state, to_engine_tx, events_rx);
+  shell.pump_events();
+
+  // `pending` shows the menu among the tab's held requests; the engine's
+  // disabled entry renders tagged and the separator as a rule.
+  let (_, message) = execute(&mut shell, ReplCommand::Pending { id: 0 });
+  assert!(message.contains("Open image in new tab"), "{message}");
+  assert!(message.contains("Back [disabled]"), "{message}");
+
+  // The listing form shows the entries and leaves the menu held.
+  let (_, message) = execute(
+    &mut shell,
+    ReplCommand::Menu {
+      id: 0,
+      choice: MenuChoice::List,
+    },
+  );
+  assert!(message.contains("Open image in new tab"), "{message}");
+  assert!(shell.pending_menu(0).is_some(), "listing holds the menu");
+
+  // A selection rides with the action word; the reply names it, not labels.
+  let (_, message) = execute(
+    &mut shell,
+    ReplCommand::Menu {
+      id: 0,
+      choice: MenuChoice::Select(browser_protocol::ContextMenuAction::OpenImageInNewTab),
+    },
+  );
+  assert!(message.contains("openimage"), "{message}");
+  match commands.recv().expect("menu command") {
+    Command::ContextMenuAction { id, menu_id, action } => {
+      assert_eq!((id, menu_id), (0, 8));
+      assert_eq!(action, browser_protocol::ContextMenuAction::OpenImageInNewTab);
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // Answered menus are gone: the next answer finds nothing held.
+  let (_, message) = execute(
+    &mut shell,
+    ReplCommand::Menu {
+      id: 0,
+      choice: MenuChoice::Select(browser_protocol::ContextMenuAction::GoBack),
+    },
+  );
+  assert!(message.contains("no context menu open"), "{message}");
+  assert!(commands.try_recv().is_err(), "a stale answer sends nothing");
+
+  // A fresh menu takes a dismissal, and the tab is clear afterwards.
+  let (events_tx2, events_rx2) = crossbeam_channel::unbounded();
+  let (to_engine_tx2, commands2) = crossbeam_channel::unbounded();
+  events_tx2
+    .send(browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 9,
+      items: vec![browser_protocol::ContextMenuItem::Separator],
+    })
+    .expect("inject event");
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let mut shell2 = ConsoleShell::with_channels(state, to_engine_tx2, events_rx2);
+  shell2.pump_events();
+  let (_, message) = execute(
+    &mut shell2,
+    ReplCommand::Menu {
+      id: 0,
+      choice: MenuChoice::Dismiss,
+    },
+  );
+  assert!(message.contains("dismissed"), "{message}");
+  match commands2.recv().expect("menu command") {
+    Command::ContextMenuDismissed { id, menu_id } => assert_eq!((id, menu_id), (0, 9)),
+    other => panic!("unexpected command: {other:?}"),
+  }
+  let (_, message) = execute(
+    &mut shell2,
+    ReplCommand::Menu {
+      id: 0,
+      choice: MenuChoice::Dismiss,
+    },
+  );
+  assert!(message.contains("no context menu open"), "{message}");
+
+  // An unknown tab is a distinct mistake from "no menu open".
+  for choice in [MenuChoice::List, MenuChoice::Dismiss] {
+    let (_, message) = execute(&mut shell2, ReplCommand::Menu { id: 404, choice });
+    assert!(message.contains("no such tab"), "{message}");
+  }
 }

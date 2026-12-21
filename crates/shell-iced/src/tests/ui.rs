@@ -192,6 +192,7 @@ fn address_field_syncs_from_engine_events() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
   send(&mut app, Message::EngineEvents);
   assert_eq!(app.address, "https://moved.example");
@@ -219,6 +220,7 @@ fn history_state_lands_on_the_tab() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
 
   // A new tab starts with no steps in either direction.
@@ -262,6 +264,7 @@ fn engine_poll_preserves_address_edits_until_the_url_changes() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
 
   // First poll adopts the tab's URL (nothing synced yet).
@@ -324,6 +327,7 @@ fn the_viewport_handle_is_reused_until_a_new_frame_lands() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
 
   // Nothing painted yet: no handle, just the placeholder path.
@@ -396,6 +400,7 @@ fn tab_icon_handles_follow_the_favicon_generation() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
 
   // Nothing published yet: the strip holds no icon entry for the tab.
@@ -473,6 +478,7 @@ fn permission_prompt_decision_flow() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
   send(&mut app, Message::EngineEvents);
   assert_eq!(
@@ -529,6 +535,7 @@ fn dialog_prompt_decision_flow() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
   send(&mut app, Message::EngineEvents);
   assert_eq!(app.shell.pending_dialogs(0).len(), 2, "both requests are held");
@@ -617,6 +624,7 @@ fn notification_toast_flow() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
   send(&mut app, Message::EngineEvents);
   let held = app.shell.notification(0).expect("the notice is held");
@@ -643,6 +651,58 @@ fn notification_toast_flow() {
   );
   assert!(app.shell.notification(0).is_none(), "the held id clears it");
   let _ = app.view(); // toast gone
+}
+
+/// The status bar appears for the selected tab's reported status text and
+/// clears with it; a background tab's status stays invisible until the
+/// user switches to it. (Full screen has no UI surface yet — the state is
+/// recorded, see the shell's pump arm.)
+#[test]
+fn status_bar_flow() {
+  use browser_core::BrowserState;
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  state.new_tab("https://second.example".into());
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, _command_rx) = crossbeam_channel::unbounded();
+  events_tx
+    .send(browser_protocol::Event::StatusTextChanged {
+      id: 0,
+      text: "https://hover.example/".into(),
+    })
+    .expect("inject event");
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: None,
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+    pointer: None,
+  };
+  // No selection: nothing renders, so the status bar cannot appear.
+  let _ = app.view();
+
+  send(&mut app, Message::SelectTab(0));
+  send(&mut app, Message::EngineEvents);
+  assert_eq!(app.shell.tab(0).expect("tab").status_text, "https://hover.example/");
+  let _ = app.view(); // status bar rendered
+
+  // A cleared status empties the bar again.
+  events_tx
+    .send(browser_protocol::Event::StatusTextChanged {
+      id: 0,
+      text: String::new(),
+    })
+    .expect("inject event");
+  send(&mut app, Message::EngineEvents);
+  let _ = app.view(); // status bar gone
 }
 
 /// A prompt submission carries its entry: the typed text when the user
@@ -683,6 +743,7 @@ fn prompt_dialog_submits_its_entry() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
   send(&mut app, Message::EngineEvents);
   assert_eq!(app.shell.pending_dialogs(0).len(), prompts.len());
@@ -807,6 +868,7 @@ fn every_dialog_kind_renders_its_prompt() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
   send(&mut app, Message::EngineEvents);
   assert_eq!(app.shell.pending_dialogs(0).len(), 3);
@@ -1358,20 +1420,42 @@ fn moves_and_wheels_stay_page_only() {
   let moved = Event::Mouse(mouse::Event::CursorMoved {
     position: Point { x: 400.0, y: 300.0 },
   });
+  // A move inside the page publishes twice: the window position (for the
+  // context menu's anchor) and the page-relative pointer move.
   match harness.send(&moved, Some(Point { x: 400.0, y: 300.0 })).as_slice() {
-    [Message::Input(InputEvent::PointerMoved { x, y })] => {
-      assert_eq!((*x, *y), (800.0, 450.0));
+    [
+      Message::PointerPosition(position),
+      Message::Input(InputEvent::PointerMoved { x, y }),
+    ] => {
+      assert_eq!((*position, *x, *y), (Point { x: 400.0, y: 300.0 }, 800.0, 450.0));
     }
     other => panic!("unexpected move messages: {other:?}"),
+  }
+  // The same position again publishes only the page-relative half: the
+  // anchor is unchanged, so the app need not hear about it.
+  match harness.send(&moved, Some(Point { x: 400.0, y: 300.0 })).as_slice() {
+    [Message::Input(InputEvent::PointerMoved { .. })] => {}
+    other => panic!("a repeated position published: {other:?}"),
   }
   let over_bar = Event::Mouse(mouse::Event::CursorMoved {
     position: Point { x: 400.0, y: 30.0 },
   });
-  assert!(harness.send(&over_bar, Some(Point { x: 400.0, y: 30.0 })).is_empty());
+  // Over a letterbox bar the page sees nothing, but the anchor still
+  // moves: a menu opened from there belongs under the cursor.
+  match harness.send(&over_bar, Some(Point { x: 400.0, y: 30.0 })).as_slice() {
+    [Message::PointerPosition(position)] => assert_eq!(*position, Point { x: 400.0, y: 30.0 }),
+    other => panic!("unexpected bar-move messages: {other:?}"),
+  }
   let outside = Event::Mouse(mouse::Event::CursorMoved {
     position: Point { x: 2000.0, y: 2000.0 },
   });
-  assert!(harness.send(&outside, Some(Point { x: 2000.0, y: 2000.0 })).is_empty());
+  // Outside the widget entirely: the page sees nothing, but the anchor
+  // still tracks — the window position is published whatever widget the
+  // cursor happens to be over.
+  match harness.send(&outside, Some(Point { x: 2000.0, y: 2000.0 })).as_slice() {
+    [Message::PointerPosition(position)] => assert_eq!(*position, Point { x: 2000.0, y: 2000.0 }),
+    other => panic!("unexpected outside-move messages: {other:?}"),
+  }
 
   let wheel = Event::Mouse(mouse::Event::WheelScrolled {
     delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0 },
@@ -1687,6 +1771,78 @@ fn produced_text_wins_over_the_key_name() {
   assert_eq!(key_to_protocol(&Key::Unidentified, None), None);
 }
 
+/// Produced text that is not a valid key string never rides the wire:
+/// control characters (Enter's "\r", Backspace's "\u{8}", Tab's "\t") are
+/// rejected by the keyboard-types parser, so the key's own spelling travels
+/// instead — otherwise the press would arrive unparseable at the engine and
+/// be dropped, leaving the page an orphaned release (the bug where Enter
+/// and Backspace did nothing in a focused field).
+#[test]
+fn control_character_text_falls_back_to_the_key_name() {
+  assert_eq!(
+    key_to_protocol(&Key::Named(Named::Enter), Some("\r")).as_deref(),
+    Some("Enter")
+  );
+  assert_eq!(
+    key_to_protocol(&Key::Named(Named::Backspace), Some("\u{8}")).as_deref(),
+    Some("Backspace")
+  );
+  assert_eq!(
+    key_to_protocol(&Key::Named(Named::Tab), Some("\t")).as_deref(),
+    Some("Tab")
+  );
+  // A control character paired with a character key also falls back to the
+  // base key rather than travelling unparseable.
+  assert_eq!(
+    key_to_protocol(&Key::Character("a".into()), Some("\u{1}")),
+    Some("a".to_string())
+  );
+  // Non-control multi-char text is not a key string either: fall back.
+  assert_eq!(
+    key_to_protocol(&Key::Character("a".into()), Some("ab")),
+    Some("a".to_string())
+  );
+}
+
+/// The fallback keeps press and release paired: both sides spell the key
+/// the same way once control-character text is rejected.
+#[test]
+fn enter_press_and_release_travel_under_the_same_spelling() {
+  let physical = iced::keyboard::key::Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified);
+  let press = Event::Keyboard(iced::keyboard::Event::KeyPressed {
+    key: Key::Named(Named::Enter),
+    modified_key: Key::Named(Named::Enter),
+    physical_key: physical,
+    location: iced::keyboard::Location::Standard,
+    modifiers: Modifiers::NONE,
+    text: Some("\r".into()),
+    repeat: false,
+  });
+  let release = Event::Keyboard(iced::keyboard::Event::KeyReleased {
+    key: Key::Named(Named::Enter),
+    modified_key: Key::Named(Named::Enter),
+    physical_key: physical,
+    location: iced::keyboard::Location::Standard,
+    modifiers: Modifiers::NONE,
+  });
+  let press_key = match runtime_event_to_message(press, Status::Ignored, iced::window::Id::unique()) {
+    Some(Message::Input(InputEvent::Key { key, pressed, .. })) => {
+      assert!(pressed);
+      key
+    }
+    other => panic!("unexpected: {other:?}"),
+  };
+  let release_key = match runtime_event_to_message(release, Status::Ignored, iced::window::Id::unique()) {
+    Some(Message::Input(InputEvent::Key { key, pressed, .. })) => {
+      assert!(!pressed);
+      key
+    }
+    other => panic!("unexpected: {other:?}"),
+  };
+  assert_eq!(press_key, release_key);
+  assert_eq!(press_key, "Enter");
+}
+
 /// Empty produced text is not text: the base key name travels instead.
 /// A key with neither a name nor a character is dropped even when empty
 /// "text" arrived with it.
@@ -1841,6 +1997,7 @@ fn input_routes_to_the_selected_tab_only() {
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
 
   // No selection: the event goes nowhere.
@@ -1958,6 +2115,7 @@ fn ime_test_app(
     signalled: Arc::new(AtomicU8::new(0)),
     dialog_inputs: HashMap::new(),
     ime_composing: false,
+    pointer: None,
   };
   (app, command_rx, events_tx)
 }
@@ -2321,4 +2479,745 @@ fn viewport_offers_the_input_method_only_for_a_focused_page() {
   // method requests only during RedrawRequested.
   let (_, state) = focused.send_with_ime_state(&left_press());
   assert_eq!(state, InputMethod::Disabled);
+}
+
+/// The context-menu panel appears for a held menu on the selected tab; a
+/// selection rides as `Command::ContextMenuAction` and clears its record,
+/// the close affordance rides as `Command::ContextMenuDismissed`. Both
+/// messages carry the menu id as rendered, so a click drawn for a withdrawn
+/// menu answers nothing.
+#[test]
+fn context_menu_decision_flow() {
+  use browser_core::BrowserState;
+  use browser_protocol::{Command, ContextMenuAction};
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, command_rx) = crossbeam_channel::unbounded();
+  events_tx
+    .send(browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 9,
+      items: vec![
+        browser_protocol::ContextMenuItem::Item {
+          label: "Open link in new tab".into(),
+          action: ContextMenuAction::OpenLinkInNewTab,
+          enabled: true,
+        },
+        browser_protocol::ContextMenuItem::Item {
+          label: "Back".into(),
+          action: ContextMenuAction::GoBack,
+          enabled: false,
+        },
+        browser_protocol::ContextMenuItem::Separator,
+      ],
+    })
+    .expect("inject event");
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+    pointer: None,
+  };
+  send(&mut app, Message::EngineEvents);
+  assert!(app.shell.pending_menu(0).is_some(), "the menu is held");
+  // The overlay — not the layout tree — is what carries the panel now, so
+  // this is where its presence shows up.
+  assert!(app.menu_overlay().is_some(), "the overlay carries the panel");
+
+  // A selection on an enabled entry answers the menu.
+  send(
+    &mut app,
+    Message::ContextMenuAction {
+      view: 0,
+      menu_id: 9,
+      action: ContextMenuAction::OpenLinkInNewTab,
+    },
+  );
+  assert!(app.shell.pending_menu(0).is_none(), "the record is cleared");
+  match command_rx.recv().expect("menu command") {
+    Command::ContextMenuAction { id, menu_id, action } => {
+      assert_eq!((id, menu_id), (0, 9));
+      assert_eq!(action, ContextMenuAction::OpenLinkInNewTab);
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // A click drawn for the answered menu is stale and changes nothing.
+  send(
+    &mut app,
+    Message::ContextMenuAction {
+      view: 0,
+      menu_id: 9,
+      action: ContextMenuAction::GoBack,
+    },
+  );
+  assert!(command_rx.try_recv().is_err(), "a stale click sends nothing");
+  assert!(app.menu_overlay().is_none(), "no menu held: no overlay");
+
+  // The close affordance dismisses a fresh menu with no selection.
+  events_tx
+    .send(browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 10,
+      items: vec![browser_protocol::ContextMenuItem::Separator],
+    })
+    .expect("inject event");
+  send(&mut app, Message::EngineEvents);
+  send(&mut app, Message::DismissContextMenu { view: 0, menu_id: 10 });
+  assert!(app.shell.pending_menu(0).is_none(), "the record is cleared");
+  match command_rx.recv().expect("menu command") {
+    Command::ContextMenuDismissed { id, menu_id } => assert_eq!((id, menu_id), (0, 10)),
+    other => panic!("unexpected command: {other:?}"),
+  }
+}
+
+/// Answering or dismissing a context menu with no tab selected is a no-op,
+/// not a panic — the same posture as the dialog and permission prompts.
+#[test]
+fn context_menu_messages_with_no_selection_are_ignored() {
+  let mut app = App::default();
+  send(
+    &mut app,
+    Message::ContextMenuAction {
+      view: 9_999,
+      menu_id: 1,
+      action: browser_protocol::ContextMenuAction::GoBack,
+    },
+  );
+  send(
+    &mut app,
+    Message::DismissContextMenu {
+      view: 9_999,
+      menu_id: 1,
+    },
+  );
+  assert!(app.shell.tab_urls().is_empty());
+}
+
+/// The shortcut resolver matches the bound letters under the primary
+/// modifier only: bare, Shift-only, Alt-only, and Logo (non-macOS) all stay
+/// with the page, while Ctrl+letter — Shift or not — binds.
+#[test]
+fn shortcut_letters_bind_under_the_primary_modifier_only() {
+  let ctrl = Modifiers::CTRL;
+  assert_eq!(shortcut_for(&Key::Character("t".into()), ctrl), Some(Shortcut::NewTab));
+  // Shift does not block a match (Ctrl+Shift+T binds like Ctrl+T).
+  assert_eq!(
+    shortcut_for(&Key::Character("t".into()), ctrl | Modifiers::SHIFT),
+    Some(Shortcut::NewTab)
+  );
+  assert_eq!(
+    shortcut_for(&Key::Character("w".into()), ctrl),
+    Some(Shortcut::CloseTab)
+  );
+  assert_eq!(shortcut_for(&Key::Character("r".into()), ctrl), Some(Shortcut::Reload));
+  // Uppercase arrivals bind the same as lowercase.
+  assert_eq!(shortcut_for(&Key::Character("T".into()), ctrl), Some(Shortcut::NewTab));
+  // Bare, Shift-only, Alt-only, and Logo stay with the page.
+  assert_eq!(shortcut_for(&Key::Character("t".into()), Modifiers::NONE), None);
+  assert_eq!(shortcut_for(&Key::Character("t".into()), Modifiers::SHIFT), None);
+  assert_eq!(shortcut_for(&Key::Character("t".into()), Modifiers::ALT), None);
+  assert_eq!(shortcut_for(&Key::Character("t".into()), Modifiers::LOGO), None);
+  // Unbound letters stay with the page even under Ctrl.
+  assert_eq!(shortcut_for(&Key::Character("f".into()), ctrl), None);
+  // Digits bind 1-9; 0 is unbound.
+  assert_eq!(
+    shortcut_for(&Key::Character("3".into()), ctrl),
+    Some(Shortcut::SelectTabByIndex(3))
+  );
+  assert_eq!(shortcut_for(&Key::Character("0".into()), ctrl), None);
+}
+
+/// Non-ASCII characters never bind, whatever the modifiers: accents, CJK,
+/// and symbols are the page's to type. Multi-character strings bind on
+/// their first character only.
+#[test]
+fn shortcut_letters_never_bind_non_ascii() {
+  let ctrl = Modifiers::CTRL;
+  assert_eq!(shortcut_for(&Key::Character("é".into()), ctrl), None);
+  assert_eq!(shortcut_for(&Key::Character("日".into()), ctrl), None);
+  assert_eq!(shortcut_for(&Key::Character("!".into()), ctrl), None);
+  assert_eq!(shortcut_for(&Key::Character("tt".into()), ctrl), Some(Shortcut::NewTab));
+  // An empty character string has nothing to bind on.
+  assert_eq!(shortcut_for(&Key::Character("".into()), ctrl), None);
+}
+
+/// Tab cycles with the primary modifier: bare Tab is the page's focus
+/// traversal, Shift+primary reverses direction, and Alt+Tab (the window
+/// manager's own switcher) stays out of the binding set.
+#[test]
+fn tab_cycling_direction_follows_shift() {
+  let ctrl = Modifiers::CTRL;
+  assert_eq!(shortcut_for(&Key::Named(Named::Tab), ctrl), Some(Shortcut::NextTab));
+  assert_eq!(
+    shortcut_for(&Key::Named(Named::Tab), ctrl | Modifiers::SHIFT),
+    Some(Shortcut::PreviousTab)
+  );
+  assert_eq!(shortcut_for(&Key::Named(Named::Tab), Modifiers::NONE), None);
+  assert_eq!(shortcut_for(&Key::Named(Named::Tab), ctrl | Modifiers::ALT), None);
+}
+
+/// Alt+arrows are history steps and nothing else: the primary modifier must
+/// be absent (Ctrl+Alt+arrow belongs to the page or the OS, not here), and
+/// bare arrows stay with the page's scrolling.
+#[test]
+fn alt_arrows_step_history_without_the_primary_modifier() {
+  let alt = Modifiers::ALT;
+  assert_eq!(shortcut_for(&Key::Named(Named::ArrowLeft), alt), Some(Shortcut::GoBack));
+  assert_eq!(
+    shortcut_for(&Key::Named(Named::ArrowRight), alt),
+    Some(Shortcut::GoForward)
+  );
+  assert_eq!(shortcut_for(&Key::Named(Named::ArrowLeft), Modifiers::NONE), None);
+  assert_eq!(shortcut_for(&Key::Named(Named::ArrowLeft), alt | Modifiers::CTRL), None);
+}
+
+/// The release-side suppression pairs by identity: a release carrying a
+/// binding's own key-and-modifier identity was pressed as that binding too,
+/// so it never reaches the page (this covers the Linux quirk where Ctrl
+/// combos arrive with their raw character). A plain letter typed with no
+/// modifiers reaches the page on both sides; neither does an unbound letter
+/// under any modifiers — Shift never blocks a match, so a Ctrl+Shift+letter
+/// press was forwarded and its release must balance it.
+#[test]
+fn release_suppression_mirrors_the_press_side() {
+  let ctrl = Modifiers::CTRL;
+  // The same identity as a consumed press: suppressed.
+  assert!(release_consumed(&Key::Character("t".into()), ctrl));
+  assert!(release_consumed(&Key::Named(Named::Tab), ctrl));
+  // Shift does not unbind (Ctrl+Shift+T was consumed): suppressed too.
+  assert!(release_consumed(&Key::Character("t".into()), ctrl | Modifiers::SHIFT));
+  // A plain letter release with nothing held rides the wire.
+  assert!(!release_consumed(&Key::Character("t".into()), Modifiers::NONE));
+  // An unbound letter release rides the wire even under Ctrl.
+  assert!(!release_consumed(&Key::Character("f".into()), ctrl));
+  // Named keys other than Tab ride the wire under any modifiers here.
+  assert!(!release_consumed(&Key::Named(Named::Enter), ctrl));
+}
+
+/// A consumed shortcut never reaches the page: the press becomes
+/// [`Message::Shortcut`], and its release is suppressed. An unbound key
+/// still travels as page input, captured or not.
+#[test]
+fn consumed_shortcuts_never_reach_the_page() {
+  use iced::keyboard::key::{NativeCode, Physical};
+  let physical = Physical::Unidentified(NativeCode::Unidentified);
+  let dispatch = |event: Event| runtime_event_to_message(event, Status::Ignored, iced::window::Id::unique());
+  let press = |key: Key, modifiers: Modifiers| -> Event {
+    Event::Keyboard(iced::keyboard::Event::KeyPressed {
+      key: key.clone(),
+      modified_key: key,
+      physical_key: physical,
+      location: iced::keyboard::Location::Standard,
+      modifiers,
+      text: None,
+      repeat: false,
+    })
+  };
+  // Ctrl+T: consumed as a shortcut.
+  match dispatch(press(Key::Character("t".into()), Modifiers::CTRL)) {
+    Some(Message::Shortcut(Shortcut::NewTab)) => {}
+    other => panic!("unexpected: {other:?}"),
+  }
+  // Its release is suppressed — the page must not hear a release without
+  // its press.
+  let release = Event::Keyboard(iced::keyboard::Event::KeyReleased {
+    key: Key::Character("t".into()),
+    modified_key: Key::Character("t".into()),
+    physical_key: physical,
+    location: iced::keyboard::Location::Standard,
+    modifiers: Modifiers::CTRL,
+  });
+  assert!(dispatch(release).is_none());
+  // An unbound key still reaches the page.
+  match dispatch(press(Key::Character("a".into()), Modifiers::NONE)) {
+    Some(Message::Input(InputEvent::Key { key, pressed, .. })) => {
+      assert_eq!(key, "a");
+      assert!(pressed);
+    }
+    other => panic!("unexpected: {other:?}"),
+  }
+}
+
+/// The tab-cycling shortcuts walk the strip in creation order and wrap at
+/// both ends; with no valid selection, NextTab enters at the first tab and
+/// PreviousTab at the last.
+#[test]
+fn tab_cycling_walks_the_strip_and_wraps() {
+  let mut app = App::default();
+  // No tabs: cycling is a no-op, not a panic.
+  send(&mut app, Message::Shortcut(Shortcut::NextTab));
+  send(&mut app, Message::Shortcut(Shortcut::PreviousTab));
+  assert!(app.shell.tab_urls().is_empty());
+
+  let (first, second) = open_two_tabs(&mut app);
+  app.select(first);
+  // Forward from the first wraps to the last.
+  send(&mut app, Message::Shortcut(Shortcut::NextTab));
+  assert_eq!(app.selected, Some(second));
+  // Forward again wraps back to the first.
+  send(&mut app, Message::Shortcut(Shortcut::NextTab));
+  assert_eq!(app.selected, Some(first));
+  // Backward from the first wraps to the last.
+  send(&mut app, Message::Shortcut(Shortcut::PreviousTab));
+  assert_eq!(app.selected, Some(second));
+
+  // No selection (none was ever made, or the selected tab vanished): the
+  // directions enter at their natural ends.
+  let mut state = browser_core::BrowserState::default();
+  for _ in 0..3 {
+    state.new_tab("https://example.com".into());
+  }
+  let (_events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, command_rx) = crossbeam_channel::unbounded();
+  let mut app = App {
+    shell: Shell::with_channels(state, shell_tx, events_rx),
+    address: String::new(),
+    selected: None,
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+    pointer: None,
+  };
+  send(&mut app, Message::Shortcut(Shortcut::NextTab));
+  assert_eq!(app.selected, Some(0));
+  let last = app.shell.tab_urls().len() - 1;
+  app.selected = None;
+  send(&mut app, Message::Shortcut(Shortcut::PreviousTab));
+  assert_eq!(app.selected, Some(last as ViewId));
+  // The stale commands never reached an engine: cycling is selection-only.
+  assert_no_commands(&command_rx);
+}
+
+/// Ctrl+<digit> selects the Nth tab in strip order; an index past the end
+/// selects nothing (the binding is 1-based and digits only reach 9).
+#[test]
+fn tab_index_shortcuts_select_by_position() {
+  let mut app = App::default();
+  let (first, second) = open_two_tabs(&mut app);
+  // Index 2 selects the second tab; index 0 is unreachable (digits 1-9
+  // only), and past-the-end selects nothing.
+  send(&mut app, Message::Shortcut(Shortcut::SelectTabByIndex(2)));
+  assert_eq!(app.selected, Some(second));
+  send(&mut app, Message::Shortcut(Shortcut::SelectTabByIndex(1)));
+  assert_eq!(app.selected, Some(first));
+  let before = app.selected;
+  send(&mut app, Message::Shortcut(Shortcut::SelectTabByIndex(9)));
+  assert_eq!(app.selected, before);
+}
+
+/// The chrome shortcuts drive the same broker paths as their toolbar and
+/// menu buttons: new tab, close tab, reload, and history steps — with no
+/// selection they are no-ops, never panics.
+#[test]
+fn chrome_shortcuts_drive_the_broker_paths() {
+  let (_events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, command_rx) = crossbeam_channel::unbounded();
+  let mut state = browser_core::BrowserState::default();
+  let id = state.new_tab("https://example.com".into());
+  let mut app = App {
+    shell: Shell::with_channels(state, shell_tx, events_rx),
+    address: String::new(),
+    selected: None,
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+    pointer: None,
+  };
+
+  // New tab opens and selects.
+  send(&mut app, Message::Shortcut(Shortcut::NewTab));
+  let opened = app.selected.expect("NewTab selects the new tab");
+  assert_eq!(app.shell.tab_urls().len(), 2);
+  assert_ne!(opened, id, "the new tab is a different view");
+
+  // Close tab closes the selected one; the survivor keeps the selection.
+  send(&mut app, Message::Shortcut(Shortcut::CloseTab));
+  assert_eq!(app.shell.tab_urls().len(), 1);
+  assert_eq!(app.selected, Some(id));
+
+  // Reload and history steps reach the engine for the selected tab. The
+  // two shortcuts above left their own commands (CreateView, CloseView) on
+  // the channel; drain them before matching.
+  send(&mut app, Message::Shortcut(Shortcut::Reload));
+  let create = command_rx.recv().expect("create command");
+  assert!(matches!(create, browser_protocol::Command::CreateView { .. }));
+  let close = command_rx.recv().expect("close command");
+  assert!(matches!(close, browser_protocol::Command::CloseView { .. }));
+  match command_rx.recv().expect("reload command") {
+    browser_protocol::Command::Reload { id: received } => assert_eq!(received, id),
+    other => panic!("unexpected command: {other:?}"),
+  }
+  send(&mut app, Message::Shortcut(Shortcut::GoBack));
+  match command_rx.recv().expect("back command") {
+    browser_protocol::Command::GoBack { id: received } => assert_eq!(received, id),
+    other => panic!("unexpected command: {other:?}"),
+  }
+  send(&mut app, Message::Shortcut(Shortcut::GoForward));
+  match command_rx.recv().expect("forward command") {
+    browser_protocol::Command::GoForward { id: received } => assert_eq!(received, id),
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // With no selection, the tab-dependent shortcuts are no-ops.
+  app.selected = None;
+  let tabs = app.shell.tab_urls().len();
+  send(&mut app, Message::Shortcut(Shortcut::CloseTab));
+  send(&mut app, Message::Shortcut(Shortcut::Reload));
+  assert_eq!(app.shell.tab_urls().len(), tabs);
+  assert_no_commands(&command_rx);
+}
+
+/// The placement rule: below the anchor when that side fits and has at least
+/// as much room as the other, flipped upward otherwise, with both axes
+/// clamped so a panel wider or taller than its space still stays in the
+/// window.
+#[test]
+fn menu_position_prefers_below_and_clamps_into_the_window() {
+  let bounds = Size::new(800.0, 600.0);
+  let size = Size::new(200.0, 100.0);
+
+  // Plenty of room below: the panel opens straight under the anchor.
+  assert_eq!(
+    menu_position(Point::new(100.0, 100.0), size, bounds),
+    Point::new(100.0, 100.0)
+  );
+
+  // The exact boundary — the panel is precisely as tall as the space below —
+  // still opens below rather than flipping on a hair's breadth.
+  let edge = Size::new(800.0, 300.0);
+  assert_eq!(
+    menu_position(Point::new(0.0, 300.0), edge, bounds),
+    Point::new(0.0, 300.0)
+  );
+
+  // Anchored on the bottom edge: it does not fit below at all, and above has
+  // more room, so it opens upward.
+  assert_eq!(
+    menu_position(Point::new(400.0, 600.0), size, bounds),
+    Point::new(400.0, 500.0)
+  );
+
+  // Less room below than above: flip upward so the panel's bottom edge meets
+  // the anchor.
+  assert_eq!(
+    menu_position(Point::new(100.0, 500.0), size, bounds),
+    Point::new(100.0, 400.0)
+  );
+
+  // Equal space on both sides favours below, matching the >= boundary.
+  assert_eq!(
+    menu_position(Point::new(0.0, 300.0), Size::new(100.0, 300.0), bounds),
+    Point::new(0.0, 300.0)
+  );
+
+  // A panel taller than the whole window fits on neither side: it opens
+  // where there was more room and then clamps to the top instead of hanging
+  // off the bottom.
+  let tall = Size::new(100.0, 700.0);
+  assert_eq!(
+    menu_position(Point::new(0.0, 500.0), tall, bounds),
+    Point::new(0.0, 0.0)
+  );
+
+  // Horizontal clamp: an anchor within a panel-width of the right edge shifts
+  // the panel left so its right edge meets the window's.
+  assert_eq!(
+    menu_position(Point::new(750.0, 100.0), size, bounds),
+    Point::new(600.0, 100.0)
+  );
+
+  // A window narrower than the panel: the clamp floors at zero rather than
+  // pushing the panel off the left edge.
+  assert_eq!(
+    menu_position(Point::new(50.0, 0.0), Size::new(900.0, 50.0), bounds),
+    Point::new(0.0, 0.0)
+  );
+
+  // The top-left corner is the origin under either choice.
+  assert_eq!(menu_position(Point::ORIGIN, size, bounds), Point::ORIGIN);
+}
+
+/// A pointer position the viewport publishes lands on the app, and a repeat
+/// of the position it already holds changes nothing — the anchor is a
+/// latest-value cache, not an event log.
+#[test]
+fn pointer_position_records_the_last_seen_anchor() {
+  let mut app = App::default();
+  assert_eq!(app.pointer, None, "no anchor before the pointer is seen");
+
+  send(&mut app, Message::PointerPosition(Point::new(120.0, 60.0)));
+  assert_eq!(app.pointer, Some(Point::new(120.0, 60.0)));
+
+  send(&mut app, Message::PointerPosition(Point::new(120.0, 60.0)));
+  assert_eq!(app.pointer, Some(Point::new(120.0, 60.0)), "a repeat is idempotent");
+
+  send(&mut app, Message::PointerPosition(Point::new(300.0, 400.0)));
+  assert_eq!(app.pointer, Some(Point::new(300.0, 400.0)));
+}
+
+/// A held menu with no pointer seen yet (the user navigated without ever
+/// moving the mouse) anchors at the window centre rather than panicking.
+#[test]
+fn a_menu_without_a_pointer_anchors_at_the_window_centre() {
+  use browser_core::BrowserState;
+  use browser_protocol::ContextMenuAction;
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, _command_rx) = crossbeam_channel::unbounded();
+  events_tx
+    .send(browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 4,
+      items: vec![browser_protocol::ContextMenuItem::Item {
+        label: "Back".into(),
+        action: ContextMenuAction::GoBack,
+        enabled: true,
+      }],
+    })
+    .expect("inject event");
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+    pointer: None,
+  };
+  send(&mut app, Message::EngineEvents);
+
+  let renderer = iced::Renderer::new(iced::Font::with_name("rowser-test"), 14.0_f32.into());
+  let bounds = Size::new(window::SIZE.width, window::SIZE.height);
+  let centre = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+
+  // The anchor is private to the overlay, so the placement it produces is
+  // what to assert on: from the centre there is more room below than above,
+  // so the panel opens with its top-left corner at the anchor.
+  // The overlay's own anchor is what placement is built on; read it out
+  // before the app is borrowed mutably again (the held element borrows the
+  // app's state and cannot live across that).
+  // The panel's top-left corner is where the anchor lands: assert placement
+  // through the layout node, not through a concrete-type accessor that would
+  // need `as_any` on the dyn Overlay.
+  {
+    let mut held = app.menu_overlay().expect("the menu is held");
+    let node = held.as_overlay_mut().layout(&renderer, bounds);
+    assert_eq!(node.bounds().position(), centre);
+  }
+
+  // Once the pointer moves, the same menu anchors there instead.
+  send(&mut app, Message::PointerPosition(Point::new(50.0, 50.0)));
+  {
+    let mut held = app.menu_overlay().expect("still held");
+    let node = held.as_overlay_mut().layout(&renderer, bounds);
+    assert_eq!(node.bounds().position(), Point::new(50.0, 50.0));
+  }
+}
+
+/// A cursor iced cannot locate publishes nothing at all: neither the anchor
+/// nor a page-relative move can be derived from no position.
+#[test]
+fn an_unavailable_cursor_publishes_nothing() {
+  let mut harness = ViewportHarness::new(1600, 900);
+  let moved = Event::Mouse(mouse::Event::CursorMoved {
+    position: Point::ORIGIN,
+  });
+  assert!(harness.send(&moved, None).is_empty());
+}
+
+/// The root widget hands the runtime the menu as the window's overlay — the
+/// only route that reaches it — and nothing when no menu is held.
+#[test]
+fn the_root_widget_carries_the_menu_as_an_overlay() {
+  use browser_core::BrowserState;
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://known.example".into());
+  let (events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, _command_rx) = crossbeam_channel::unbounded();
+  events_tx
+    .send(browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 7,
+      items: vec![browser_protocol::ContextMenuItem::Separator],
+    })
+    .expect("inject event");
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+    pointer: Some(Point::new(10.0, 10.0)),
+  };
+  send(&mut app, Message::EngineEvents);
+
+  let renderer = iced::Renderer::new(iced::Font::with_name("rowser-test"), 14.0_f32.into());
+  let bounds = Rectangle {
+    x: 0.0,
+    y: 0.0,
+    width: window::SIZE.width,
+    height: window::SIZE.height,
+  };
+  let node = layout::Node::new(Size::new(bounds.width, bounds.height));
+  let layout = Layout::new(&node);
+
+  let mut root = Root::new(app.view(), app.menu_overlay());
+  {
+    let mut tree = Tree::empty();
+    let mut overlay = root
+      .overlay(&mut tree, layout, &renderer, &bounds, Vector::ZERO)
+      .expect("a held menu becomes the window's overlay");
+    // Laying it out against the window bounds places the panel at the
+    // anchor: x is clamped only when the anchor is near the right edge.
+    let node = overlay
+      .as_overlay_mut()
+      .layout(&renderer, Size::new(bounds.width, bounds.height));
+    assert_eq!(node.bounds().position(), Point::new(10.0, 10.0));
+  }
+
+  // With no menu held the root contributes no overlay at all. The first
+  // root's borrow of the app ends here so `send` can take the app again.
+  drop(root);
+  send(&mut app, Message::DismissContextMenu { view: 0, menu_id: 7 });
+  let mut root = Root::new(app.view(), app.menu_overlay());
+  let mut tree = Tree::empty();
+  assert!(
+    root
+      .overlay(&mut tree, layout, &renderer, &bounds, Vector::ZERO)
+      .is_none()
+  );
+}
+
+/// A window resize tells every open view the new bounds and remembers the
+/// size for tabs opened from now on. The engine's rendering context is
+/// created at a fixed size; without this, resizing the window would leave
+/// frames at the old size and the viewport's `Contain` fit would letterbox
+/// them. The clamp keeps the engine from seeing a refused resize.
+#[test]
+fn window_resize_resizes_every_view_and_remembers_the_size() {
+  use browser_core::BrowserState;
+  use browser_protocol::Command;
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://first.example".into());
+  state.new_tab("https://second.example".into());
+  let (_events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, command_rx) = crossbeam_channel::unbounded();
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+    pointer: None,
+  };
+
+  send(&mut app, Message::WindowResized(Size::new(800.0, 600.0)));
+
+  // Every open view got a resize command with the new bounds.
+  for expected_id in [0u64, 1] {
+    match command_rx.recv().expect("resize command") {
+      Command::Resize { id, bounds } => {
+        assert_eq!(id, expected_id);
+        assert_eq!((bounds.width, bounds.height), (800, 600));
+      }
+      other => panic!("unexpected command: {other:?}"),
+    }
+  }
+
+  // A tab opened from now on starts at the remembered size, not the
+  // compile-time default.
+  let id = app.shell.open_tab("https://third.example").expect("opens");
+  match command_rx.recv().expect("create command") {
+    Command::CreateView { bounds, .. } => assert_eq!((bounds.width, bounds.height), (800, 600)),
+    other => panic!("unexpected command: {other:?}"),
+  }
+  let _ = id;
+}
+
+/// A degenerate size is clamped into the protocol's accepted range rather
+/// than dropped: a zero-width window still remembers a usable size, and an
+/// absurd one is capped at the maximum, so the engine never sees a refused
+/// resize.
+#[test]
+fn window_resize_clamps_degenerate_sizes() {
+  use browser_core::BrowserState;
+
+  let mut state = BrowserState::default();
+  state.new_tab("https://first.example".into());
+  let (_events_tx, events_rx) = crossbeam_channel::unbounded();
+  let (shell_tx, _command_rx) = crossbeam_channel::unbounded();
+  let shell = Shell::with_channels(state, shell_tx, events_rx);
+  let mut app = App {
+    shell,
+    address: String::new(),
+    selected: Some(0),
+    show_settings: false,
+    viewport_frame: None,
+    tab_icons: HashMap::new(),
+    synced_from: None,
+    signalled: Arc::new(AtomicU8::new(0)),
+    dialog_inputs: HashMap::new(),
+    ime_composing: false,
+    pointer: None,
+  };
+
+  // A zero width is clamped to 1 before remembering.
+  send(&mut app, Message::WindowResized(Size::new(0.0, 400.0)));
+  assert_eq!(app.shell.last_view_size(), Some((1, 400)));
+
+  // An absurd size is clamped to the protocol's maximum.
+  send(&mut app, Message::WindowResized(Size::new(1e9, 1e9)));
+  assert_eq!(
+    app.shell.last_view_size(),
+    Some((browser_protocol::MAX_DIMENSION, browser_protocol::MAX_DIMENSION))
+  );
+}
+
+/// With no tab selected a resize still remembers the size (there are no
+/// views to resize, but the next tab opened should start at it).
+#[test]
+fn window_resize_with_no_tabs_remembers_the_size() {
+  let mut app = App::default();
+  send(&mut app, Message::WindowResized(Size::new(1024.0, 768.0)));
+  assert_eq!(app.shell.last_view_size(), Some((1024, 768)));
 }

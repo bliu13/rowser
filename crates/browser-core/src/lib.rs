@@ -3,7 +3,7 @@
 //! the sandbox layer); shells only present and forward.
 
 use browser_config::{FeatureConfig, keys};
-use browser_protocol::{ConsoleLevel, DialogKind, LoadState, Permission, PlaybackState, ViewId};
+use browser_protocol::{ConsoleLevel, ContextMenuItem, DialogKind, LoadState, Permission, PlaybackState, ViewId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub mod address;
@@ -35,6 +35,11 @@ pub struct BrowserState {
   /// the engine-assigned dialog id. The adapter bounds how many it holds per
   /// view, so this collection cannot grow without limit.
   dialogs: HashMap<ViewId, Vec<PendingDialog>>,
+  /// The context menu a tab holds open, if any. At most one per tab: Servo
+  /// replaces an open menu with the newest one, so a second `open` for the
+  /// same tab supersedes the first (the engine withdraws the old control and
+  /// reports the replacement). Correlated by the engine-assigned menu id.
+  menus: HashMap<ViewId, PendingMenu>,
   /// Tabs whose content has a focused editable element (engine-reported
   /// through the input-method control seam): shells use this to decide
   /// whether to offer the OS input method for a view. A set, not per-tab
@@ -91,6 +96,15 @@ pub struct Tab {
   /// both false — no steps until the history says otherwise.
   pub can_go_back: bool,
   pub can_go_forward: bool,
+  /// The view's status text (`window.status`, link hover), as reported by
+  /// the engine via `Event::StatusTextChanged`. Empty means the page set
+  /// no status text. Content-supplied: present it only where the user
+  /// asked, never in logs.
+  pub status_text: String,
+  /// Whether the view is fullscreen, as reported by the engine via
+  /// `Event::FullscreenChanged`. False is the rest state; new tabs start
+  /// windowed.
+  pub fullscreen: bool,
 }
 
 /// The load outcome a tab has reached, as recorded in broker state
@@ -209,6 +223,18 @@ pub struct PendingDialog {
   pub default_value: String,
 }
 
+/// One context menu a tab holds open: the engine's item list, awaiting the
+/// user's selection (or a dismissal). At most one per tab — Servo replaces
+/// an open menu with the newest — correlated by the engine-assigned
+/// `menu_id` (meaningful only alongside its view id). Labels are
+/// engine-authored text (page titles and URLs among them) and may carry
+/// anything: present them in the menu UI, never in logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMenu {
+  pub menu_id: u64,
+  pub items: Vec<ContextMenuItem>,
+}
+
 impl BrowserState {
   pub fn new() -> Self {
     Self::default()
@@ -239,6 +265,8 @@ impl BrowserState {
         scheme_fallback: None,
         can_go_back: false,
         can_go_forward: false,
+        status_text: String::new(),
+        fullscreen: false,
       },
     );
     id
@@ -249,6 +277,7 @@ impl BrowserState {
     self.permissions.remove(&id);
     self.authentications.remove(&id);
     self.dialogs.remove(&id);
+    self.menus.remove(&id);
     self.ime_focused.remove(&id);
   }
 
@@ -640,6 +669,39 @@ impl BrowserState {
       self.dialogs.remove(&id);
     }
     Some(resolved)
+  }
+
+  /// Record the context menu a tab holds open, from a validated engine
+  /// event. A second open for the same tab supersedes the first — Servo
+  /// replaces an open menu with the newest one, so keeping both would let a
+  /// stale menu's answer act on a control the engine no longer holds.
+  /// Returns `false` for an unknown tab (content cannot mint held state by
+  /// naming a view id it was not given); validation has already bounded the
+  /// item count and label sizes.
+  pub fn open_menu(&mut self, id: ViewId, menu_id: u64, items: Vec<ContextMenuItem>) -> bool {
+    if !self.tabs.contains_key(&id) {
+      return false;
+    }
+    self.menus.insert(id, PendingMenu { menu_id, items });
+    true
+  }
+
+  /// The context menu a tab holds open, for the shell to draw.
+  pub fn menu(&self, id: ViewId) -> Option<&PendingMenu> {
+    self.menus.get(&id)
+  }
+
+  /// Resolve the tab's held menu — by the user's selection or a dismissal:
+  /// either removes the record (there is no post-menu state). Returns the
+  /// resolved menu so the caller can tell what was live, or `None` when
+  /// nothing matched (stale id, dismissed menu, or unknown view) — an
+  /// answer is only meaningful for a menu this broker still holds.
+  pub fn resolve_menu(&mut self, id: ViewId, menu_id: u64) -> Option<PendingMenu> {
+    let held = self.menus.get(&id)?;
+    if held.menu_id != menu_id {
+      return None;
+    }
+    self.menus.remove(&id)
   }
 
   /// Record whether a tab's content has a focused editable element: the

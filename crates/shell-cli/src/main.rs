@@ -224,6 +224,13 @@ fn main() -> ExitCode {
         for (id, notification_id, title, body) in shell.take_notifications() {
           println!("{}", shell_cli::format_notification(id, notification_id, &title, &body));
         }
+        // A context menu raised by content surfaces here for the same reason
+        // as a dialog: the page waits on a selection or a dismissal. Only ids
+        // and the item count ride this line — the labels belong to `pending`
+        // (and `menu`), where the user reads them.
+        for (id, menu_id, items) in shell.take_menu_reports() {
+          println!("{}", shell_cli::format_menu_report(id, menu_id, items));
+        }
         if matches!(outcome, Outcome::Quit) {
           break;
         }

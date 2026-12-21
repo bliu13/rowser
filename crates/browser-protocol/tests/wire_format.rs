@@ -8,8 +8,8 @@
 #[allow(clippy::expect_used)]
 mod tests {
   use browser_protocol::{
-    Bounds, Command, ConsoleLevel, DialogKind, Event, FrameHandle, ImeCompositionState, ImeEvent, InputEvent,
-    LoadState, MediaAction, Permission, PlaybackState, ViewId,
+    Bounds, Command, ConsoleLevel, ContextMenuAction, ContextMenuItem, DialogKind, Event, FrameHandle,
+    ImeCompositionState, ImeEvent, InputEvent, LoadState, MediaAction, Permission, PlaybackState, ViewId,
   };
 
   /// Sizes crossing the boundary must be fixed-width, not pointer-width.
@@ -119,6 +119,15 @@ mod tests {
         accepted: true,
         text: Some("ada".to_string()),
       },
+      // The context-menu commands pin the `menu_id` width and the action's
+      // wire spelling; every action variant is pinned by
+      // `context_menu_items_and_actions_round_trip`.
+      Command::ContextMenuAction {
+        id: 1,
+        menu_id: (u32::MAX as u64) + 1,
+        action: ContextMenuAction::CopyLink,
+      },
+      Command::ContextMenuDismissed { id: 1, menu_id: 2 },
     ];
     for cmd in cmds {
       let json = serde_json::to_string(&cmd).expect("serialize");
@@ -134,6 +143,16 @@ mod tests {
       Event::TitleChanged {
         id: 1,
         title: "Example".to_string(),
+      },
+      // The minor signals each ride as their own event; their full JSON
+      // spellings are pinned by `minor_signals_json_shape_is_pinned`.
+      Event::StatusTextChanged {
+        id: 1,
+        text: "https://example.com/".to_string(),
+      },
+      Event::FullscreenChanged {
+        id: 1,
+        fullscreen: true,
       },
       // The IME context report carries no payload — only the view and the
       // focus bit; composition text travels the other direction, as an
@@ -187,6 +206,22 @@ mod tests {
         }),
       },
       Event::FaviconChanged { id: 2, handle: None },
+      // The context-menu notices ride as their own family; the full item
+      // and action spellings are pinned by
+      // `context_menu_items_and_actions_round_trip`.
+      Event::ContextMenuOpened {
+        id: 1,
+        menu_id: (u32::MAX as u64) + 1,
+        items: vec![
+          ContextMenuItem::Item {
+            label: "Open Link in New Tab".to_string(),
+            action: ContextMenuAction::OpenLinkInNewTab,
+            enabled: true,
+          },
+          ContextMenuItem::Separator,
+        ],
+      },
+      Event::ContextMenuDismissed { id: 1, menu_id: 2 },
       Event::Crashed { id: ViewId::MAX },
       Event::PermissionRequested {
         id: 1,
@@ -675,5 +710,111 @@ mod tests {
     let value: serde_json::Value = serde_json::to_value(&blurred).expect("serialize");
     assert_eq!(value["ImeContext"]["id"].as_u64(), Some(8));
     assert_eq!(value["ImeContext"]["focused"].as_bool(), Some(false));
+  }
+
+  /// Every context-menu action must round-trip distinctly, and the item
+  /// shape pins its field spellings: a renamed field or variant would
+  /// round-trip fine yet break every peer on the other side. The disabled
+  /// flag rides as a plain boolean, and an empty label rides verbatim.
+  #[test]
+  fn context_menu_items_and_actions_round_trip() {
+    let all = [
+      ContextMenuAction::GoBack,
+      ContextMenuAction::GoForward,
+      ContextMenuAction::Reload,
+      ContextMenuAction::CopyLink,
+      ContextMenuAction::OpenLinkInNewTab,
+      ContextMenuAction::CopyImageLink,
+      ContextMenuAction::OpenImageInNewTab,
+    ];
+    for (i, a) in all.iter().enumerate() {
+      for (b, other) in all.iter().enumerate() {
+        if i == b {
+          assert_eq!(a, other);
+        } else {
+          assert_ne!(a, other);
+        }
+      }
+    }
+
+    let items = vec![
+      ContextMenuItem::Item {
+        label: "Back".to_string(),
+        action: ContextMenuAction::GoBack,
+        enabled: false,
+      },
+      ContextMenuItem::Separator,
+    ];
+    let ev = Event::ContextMenuOpened {
+      id: 9,
+      menu_id: (u32::MAX as u64) + 1,
+      items,
+    };
+    let json = serde_json::to_string(&ev).expect("serialize");
+    let back: Event = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(format!("{back:?}"), format!("{ev:?}"));
+
+    let value: serde_json::Value = serde_json::to_value(&ev).expect("serialize");
+    assert_eq!(value["ContextMenuOpened"]["id"].as_u64(), Some(9));
+    assert_eq!(
+      value["ContextMenuOpened"]["menu_id"].as_u64(),
+      Some((u32::MAX as u64) + 1)
+    );
+    assert_eq!(
+      value["ContextMenuOpened"]["items"][0]["Item"]["label"].as_str(),
+      Some("Back")
+    );
+    assert_eq!(
+      value["ContextMenuOpened"]["items"][0]["Item"]["action"],
+      serde_json::json!("GoBack")
+    );
+    assert_eq!(
+      value["ContextMenuOpened"]["items"][0]["Item"]["enabled"].as_bool(),
+      Some(false)
+    );
+    // A separator carries no payload: it must not collapse into an item
+    // or a missing entry.
+    assert_eq!(value["ContextMenuOpened"]["items"][1], serde_json::json!("Separator"));
+  }
+
+  /// The minor signals pin their field spellings too: `text` must ride as a
+  /// plain string (empty means "no status text") and `fullscreen` must stay
+  /// a plain boolean on both sides, true and false each surviving distinctly.
+  #[test]
+  fn minor_signals_json_shape_is_pinned() {
+    let status = Event::StatusTextChanged {
+      id: 5,
+      text: "https://example.com/".to_string(),
+    };
+    let value: serde_json::Value = serde_json::to_value(&status).expect("serialize");
+    assert_eq!(value["StatusTextChanged"]["id"].as_u64(), Some(5));
+    assert_eq!(
+      value["StatusTextChanged"]["text"].as_str(),
+      Some("https://example.com/")
+    );
+
+    // An empty status rides verbatim: it must not collapse into a missing
+    // field or a different encoding.
+    let cleared = Event::StatusTextChanged {
+      id: 5,
+      text: String::new(),
+    };
+    let value: serde_json::Value = serde_json::to_value(&cleared).expect("serialize");
+    assert_eq!(value["StatusTextChanged"]["text"].as_str(), Some(""));
+
+    let entered = Event::FullscreenChanged {
+      id: 5,
+      fullscreen: true,
+    };
+    let value: serde_json::Value = serde_json::to_value(&entered).expect("serialize");
+    assert_eq!(value["FullscreenChanged"]["id"].as_u64(), Some(5));
+    assert_eq!(value["FullscreenChanged"]["fullscreen"].as_bool(), Some(true));
+
+    let exited = Event::FullscreenChanged {
+      id: 5,
+      fullscreen: false,
+    };
+    let value: serde_json::Value = serde_json::to_value(&exited).expect("serialize");
+    assert_eq!(value["FullscreenChanged"]["fullscreen"].as_bool(), Some(false));
   }
 }

@@ -211,6 +211,11 @@ pub struct Limits {
   pub max_string: u64,
 }
 
+/// The most items a context menu may carry. Servo's own menus are small (a
+/// handful of entries); the cap exists so a hostile content process cannot
+/// grow broker memory with an unbounded menu — generous, not tight.
+pub const MAX_CONTEXT_MENU_ITEMS: u64 = 64;
+
 /// Validate with the ceilings enabled by `config`.
 ///
 /// When `sandbox.strict_validation` is off the size ceilings are relaxed, but
@@ -330,6 +335,19 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
       }
       true
     }
+    // The status text is content-supplied like a title — and hover/status
+    // churn can arrive at any size, so it rides the same string ceiling.
+    Event::StatusTextChanged { id, text } => {
+      if !known_views(*id) {
+        log::warn!("dropped StatusTextChanged for unknown view {id}");
+        return false;
+      }
+      if (text.len() as u64) > limits.max_string {
+        log::warn!("dropped oversized StatusTextChanged for view {id}");
+        return false;
+      }
+      true
+    }
     Event::ConsoleMessage { id, text, .. } => {
       if !known_views(*id) {
         log::warn!("dropped ConsoleMessage for unknown view {id}");
@@ -417,11 +435,38 @@ fn validate_limits(event: &Event, known_views: impl Fn(browser_protocol::ViewId)
       }
       true
     }
+    // The menu's item labels are engine-authored text (page titles and
+    // URLs among them) — bounded like every other string here, and the
+    // item count is bounded too so a hostile content process cannot grow
+    // broker memory with an unbounded menu. Rejections never echo labels.
+    Event::ContextMenuOpened { id, items, .. } => {
+      if !known_views(*id) {
+        log::warn!("dropped ContextMenuOpened for unknown view {id}");
+        return false;
+      }
+      if items.len() as u64 > MAX_CONTEXT_MENU_ITEMS {
+        log::warn!("dropped oversized context menu ({}) for view {id}", items.len());
+        return false;
+      }
+      for item in items {
+        let label = match item {
+          browser_protocol::ContextMenuItem::Item { label, .. } => label,
+          browser_protocol::ContextMenuItem::Separator => continue,
+        };
+        if (label.len() as u64) > limits.max_string {
+          log::warn!("dropped oversized context menu label for view {id}");
+          return false;
+        }
+      }
+      true
+    }
     Event::LoadState { id, .. }
+    | Event::FullscreenChanged { id, .. }
     | Event::Crashed { id }
     | Event::HistoryState { id, .. }
     | Event::PermissionRequested { id, .. }
     | Event::MediaPlaybackState { id, .. }
+    | Event::ContextMenuDismissed { id, .. }
     | Event::DialogDismissed { id, .. } => {
       // These carry no bounded payload (HistoryState's flags are fixed-width
       // bools), but every inbound event must still name a view this broker

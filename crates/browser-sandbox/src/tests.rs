@@ -204,6 +204,78 @@ fn console_message_is_bounded_and_view_scoped() {
   assert!(!validate_event(&ev("boom".into()), |_| false));
 }
 
+/// Status text is content-supplied like a title: bounded by the same
+/// ceiling (hover/status churn can arrive at any size) and scoped to known
+/// views. The text must never be echoed into logs on rejection.
+#[test]
+fn status_text_is_bounded_and_view_scoped() {
+  let ev = |text: String| Event::StatusTextChanged { id: 1, text };
+  assert!(validate_event(&ev("https://example.com/".into()), |_| true));
+  // An empty status is a legitimate payload (the page cleared it).
+  assert!(validate_event(&ev(String::new()), |_| true));
+  assert!(!validate_event(
+    &ev("x".repeat((LIMITS.max_string + 1) as usize)),
+    |_| true
+  ));
+  // Unknown view is rejected regardless of an otherwise valid payload.
+  assert!(!validate_event(&ev("x".into()), |_| false));
+}
+
+/// A context menu is bounded twice over: its item count (so a hostile
+/// process cannot grow broker memory with an unbounded menu) and each item
+/// label's string ceiling (engine-authored text, page titles among them).
+/// Rejections never echo labels; an unknown view is refused regardless.
+#[test]
+fn context_menu_is_bounded_and_view_scoped() {
+  use browser_protocol::{ContextMenuAction, ContextMenuItem};
+  let item = |label: &str| ContextMenuItem::Item {
+    label: label.to_string(),
+    action: ContextMenuAction::CopyLink,
+    enabled: true,
+  };
+  let menu = |items: Vec<ContextMenuItem>| Event::ContextMenuOpened {
+    id: 1,
+    menu_id: 1,
+    items,
+  };
+
+  // A normal menu (items plus a separator) rides.
+  assert!(validate_event(
+    &menu(vec![item("Back"), ContextMenuItem::Separator]),
+    |_| true
+  ));
+
+  // Unknown view is refused regardless of an otherwise valid menu.
+  let ev = Event::ContextMenuOpened {
+    id: 9_999,
+    menu_id: 1,
+    items: vec![item("Back")],
+  };
+  assert!(!validate_event(&ev, |_| false));
+
+  // One oversized label sinks the whole menu.
+  let huge = "x".repeat((LIMITS.max_string + 1) as usize);
+  assert!(!validate_event(&menu(vec![item("Back"), item(&huge)]), |_| true));
+  // A separator next to an oversized label still sinks it (no escape).
+  assert!(!validate_event(
+    &menu(vec![ContextMenuItem::Separator, item(&huge)]),
+    |_| true
+  ));
+
+  // Past the item cap: refused even when every label is small.
+  let many: Vec<ContextMenuItem> = (0..=MAX_CONTEXT_MENU_ITEMS).map(|_| item("x")).collect();
+  assert!(!validate_event(&menu(many), |_| true));
+  // Exactly at the cap rides.
+  let at_cap: Vec<ContextMenuItem> = (0..MAX_CONTEXT_MENU_ITEMS).map(|_| item("x")).collect();
+  assert!(validate_event(&menu(at_cap), |_| true));
+
+  // The dismissal carries no payload, so it is validated like every other
+  // payload-free event: the view must be one this broker issued.
+  let dismissed = |id: u64| Event::ContextMenuDismissed { id, menu_id: 1 };
+  assert!(validate_event(&dismissed(1), |_| true));
+  assert!(!validate_event(&dismissed(9_999), |_| false));
+}
+
 /// The console text ceiling follows strict validation like every other
 /// string ceiling: relaxed mode lets the oversized form through — but the
 /// unknown-view check survives relaxation in both modes.
@@ -436,6 +508,14 @@ fn payload_free_events_require_known_view() {
       id: 5,
       title: "t".into(),
     },
+    Event::FullscreenChanged {
+      id: 5,
+      fullscreen: true,
+    },
+    Event::FullscreenChanged {
+      id: 5,
+      fullscreen: false,
+    },
     Event::MediaPlaybackState {
       id: 5,
       state: PlaybackState::Playing,
@@ -517,6 +597,13 @@ fn strings_at_the_exact_ceiling_are_accepted() {
     &Event::TitleChanged {
       id: 1,
       title: at_cap.clone(),
+    },
+    |_| true
+  ));
+  assert!(validate_event(
+    &Event::StatusTextChanged {
+      id: 1,
+      text: at_cap.clone(),
     },
     |_| true
   ));

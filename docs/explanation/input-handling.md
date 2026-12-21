@@ -56,6 +56,20 @@ event to every widget regardless of where the cursor is, so the viewport's
   held press, and a release whose cursor left the displayed frame (or the
   viewport widget entirely) is clamped back onto the nearest edge of the
   page. The page never keeps a button stuck down.
+- A move also publishes its *window* position, not only the page-relative
+  one, so the app knows where the cursor was when a context menu arrived.
+  Only changed positions are published, and only for moves that reach the
+  viewport's own guard (a move another widget captured is not published at
+  all).
+
+**The context menu renders as a window overlay**, not in the layout stack:
+the runtime asks the *root* widget for an overlay and nothing else
+contributes one, so a private root widget (`Root`) carries the held menu.
+Its anchor is that last published pointer position — window coordinates,
+which is the space the runtime lays the overlay out in — flipped upward or
+clamped to stay inside the window. A click over the panel is claimed by the
+panel even when it lands on its padding or a disabled entry, so it can
+never fall through to the page as a pointer press.
 
 **Keyboard (and input-method) events go through an app-level subscription**,
 not the viewport: `iced::event::listen_with` receives only events no widget
@@ -76,6 +90,28 @@ keep Servo's input state honest:
   keyboard-types bit flags (alt `0x1`, control `0x8`, meta `0x40`, shift
   `0x200`); iced's own bit positions differ, so `modifier_bits` translates
   rather than passing numbers through.
+
+**Browser-level shortcuts sit in front of both.** Before an uncaptured
+press is mapped, `shortcut_for` checks it against the shell's binding set:
+Ctrl/Cmd+T (new tab), +W (close), +R (reload), +Tab / +Shift+Tab (cycle
+the strip), +1-9 (select the Nth tab), and Alt+arrow (history steps). On
+macOS Command stands in for Control. A match becomes `Message::Shortcut`,
+which drives the same broker paths as the toolbar buttons, and never
+reaches the page; letters bind on their produced character, lower-cased,
+and Shift never blocks a match (every binding exists in Chrome or Firefox
+too). Page-level keys stay out of the set on purpose — Ctrl+A/C/V/F/X/Z
+belong to the focused element and to any future in-page find, not to the
+shell.
+
+The listener is a pure function with no app state, so release pairing is
+decided by identity: `release_consumed` suppresses a release whose own
+key-and-modifier identity matches a binding, because its press carried
+the same identity and was consumed. This covers the windowing quirk where
+Ctrl combos still arrive with their raw character on Linux. A lone
+release is never swallowed beyond that: a modifier released before its
+letter makes the release indistinguishable from plain typing, and it
+rides the wire — a lone release for a key the page never saw a press of is
+inert there, while eating bare letters would eat real typing.
 
 ## Input methods (IME)
 

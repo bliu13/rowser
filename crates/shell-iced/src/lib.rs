@@ -71,6 +71,11 @@ pub struct Shell {
   /// runs on a timer; without this latch a dead engine would be reported on
   /// every tick instead of once.
   engine_disconnected: bool,
+  /// The page-area size most recently confirmed by the shell, in logical
+  /// pixels: `None` until the window has been measured or resized. New tabs
+  /// open at this size so a view created after a resize does not fall back
+  /// to [`DEFAULT_BOUNDS`] (see [`Shell::set_view_size`]).
+  last_view_size: Option<(u32, u32)>,
 }
 
 impl Shell {
@@ -109,6 +114,7 @@ impl Shell {
       favicon_versions: HashMap::new(),
       notifications: HashMap::new(),
       engine_disconnected: false,
+      last_view_size: None,
     }
   }
 
@@ -135,6 +141,7 @@ impl Shell {
       favicon_versions: HashMap::new(),
       notifications: HashMap::new(),
       engine_disconnected: false,
+      last_view_size: None,
     }
   }
 
@@ -345,12 +352,42 @@ impl Shell {
       return None;
     }
     let id = self.state.new_tab(url.to_string());
+    // Open at the size the shell last measured, not the compile-time
+    // default: a tab opened after a window resize would otherwise start
+    // letterboxed inside a stale frame.
+    let bounds = match self.last_view_size {
+      Some((width, height)) => browser_protocol::Bounds {
+        x: 0,
+        y: 0,
+        width,
+        height,
+      },
+      None => DEFAULT_BOUNDS,
+    };
     self.send_command(Command::CreateView {
       id,
-      bounds: DEFAULT_BOUNDS,
+      bounds,
       url: url.to_string(),
     });
     Some(id)
+  }
+
+  /// Record the page-area size the shell has measured, so tabs opened from
+  /// now on start at it (see [`Shell::open_tab`]). The caller — the windowed
+  /// shell — supplies its own viewport dimensions; a zero or absurd size is
+  /// clamped into the protocol's accepted range rather than dropped, so a
+  /// degenerate window never leaves the default in place for a later tab.
+  pub fn set_view_size(&mut self, width: u32, height: u32) {
+    let width = width.clamp(1, browser_protocol::MAX_DIMENSION);
+    let height = height.clamp(1, browser_protocol::MAX_DIMENSION);
+    self.last_view_size = Some((width, height));
+  }
+
+  /// The page-area size most recently recorded by [`Shell::set_view_size`],
+  /// or `None` before the window has been measured. Read-only; exposed so
+  /// tests can assert what a new tab would start at.
+  pub fn last_view_size(&self) -> Option<(u32, u32)> {
+    self.last_view_size
   }
 
   /// Navigate an existing tab in place, as a history entry of that tab's
@@ -426,6 +463,23 @@ impl Shell {
       return;
     }
     self.send_command(Command::InputEvent { id, event });
+  }
+
+  /// Tell the engine a tab's view was resized to `width × height`.
+  /// Unknown tabs are dropped silently. The bounds are in logical pixels;
+  /// the engine clamps to at least 1px internally and refuses absurd sizes
+  /// (see `Command::Resize`).
+  pub fn resize_view(&mut self, id: browser_protocol::ViewId, width: u32, height: u32) {
+    if !self.state.has_tab(id) {
+      return;
+    }
+    let bounds = browser_protocol::Bounds {
+      x: 0,
+      y: 0,
+      width,
+      height,
+    };
+    self.send_command(Command::Resize { id, bounds });
   }
 
   /// Close a tab and notify the engine so it can tear down the view.
@@ -505,6 +559,22 @@ impl Shell {
         browser_protocol::Event::TitleChanged { id, title } => {
           if let Some(tab) = self.state.tab_mut(id) {
             tab.title = title;
+          }
+        }
+        browser_protocol::Event::StatusTextChanged { id, text } => {
+          // Validation already ensured the view is known and the text is
+          // bounded; the status bar renders it. Content-supplied text: never
+          // a log line (same rule as console output).
+          if let Some(tab) = self.state.tab_mut(id) {
+            tab.status_text = text;
+          }
+        }
+        browser_protocol::Event::FullscreenChanged { id, fullscreen } => {
+          // Recorded in broker state. Driving the OS window's mode is a
+          // windowed-UI decision this shell does not take yet (it tracks no
+          // window id); the seam event exists and every shell sees the state.
+          if let Some(tab) = self.state.tab_mut(id) {
+            tab.fullscreen = fullscreen;
           }
         }
         browser_protocol::Event::ConsoleMessage { id, level, text } => {
@@ -597,6 +667,27 @@ impl Shell {
           // finds nothing held and changes nothing.
           if self.state.resolve_dialog(id, dialog_id).is_none() {
             log::debug!("dropped a dismissal notice for unknown view {id}");
+          }
+        }
+        browser_protocol::Event::ContextMenuOpened { id, menu_id, items } => {
+          // Validation already ensured the view is known and both bounds hold.
+          // The windowed UI raises the menu as a panel over the viewport (the
+          // position Servo reports lives on the control, not the protocol —
+          // see `docs/explanation/shell-engine-integration.md`), so the record
+          // goes on the tab and the selection rides back over the same seam.
+          // Labels are engine-authored text: they render where the user
+          // decides them and never ride a log line.
+          if !self.state.open_menu(id, menu_id, items) {
+            log::debug!("dropped a context-menu open for unknown view {id}");
+          }
+        }
+        browser_protocol::Event::ContextMenuDismissed { id, menu_id } => {
+          // The engine withdrew the menu itself: its drop semantics already
+          // resolved it ("no selection"), so nothing rides back over the
+          // seam. Forget any panel the shell raised for it; a late answer
+          // for this id finds nothing held and changes nothing.
+          if self.state.resolve_menu(id, menu_id).is_none() {
+            log::debug!("dropped a menu-dismissal notice for unknown view {id}");
           }
         }
         browser_protocol::Event::NotificationRequested {
@@ -826,6 +917,44 @@ impl Shell {
       accepted,
       text,
     });
+    true
+  }
+
+  /// The context menu held for a tab but not yet answered, if one is: the
+  /// record the UI renders its panel from. A tab carries at most one — the
+  /// engine withdraws the previous menu (riding `ContextMenuDismissed`)
+  /// before a new one arrives.
+  pub fn pending_menu(&self, id: browser_protocol::ViewId) -> Option<browser_core::PendingMenu> {
+    self.state.menu(id).cloned()
+  }
+
+  /// The user answered a held context menu for a tab: `action` is the entry
+  /// they picked. Refused (returning `false`, changing nothing) when nothing
+  /// is held under the id — a panel drawn for an older menu that has since
+  /// been withdrawn by the engine or closed with the tab. The selection rides
+  /// to the engine as `Command::ContextMenuAction`; only the ids are ever
+  /// logged, never the labels.
+  pub fn resolve_menu(
+    &mut self,
+    id: browser_protocol::ViewId,
+    menu_id: u64,
+    action: browser_protocol::ContextMenuAction,
+  ) -> bool {
+    if self.state.resolve_menu(id, menu_id).is_none() {
+      return false;
+    }
+    self.send_command(Command::ContextMenuAction { id, menu_id, action });
+    true
+  }
+
+  /// Dismiss a held context menu with no selection — what the panel's close
+  /// affordance communicates. Same refusal rule as [`Shell::resolve_menu`];
+  /// the dismissal rides as `Command::ContextMenuDismissed`.
+  pub fn dismiss_menu(&mut self, id: browser_protocol::ViewId, menu_id: u64) -> bool {
+    if self.state.resolve_menu(id, menu_id).is_none() {
+      return false;
+    }
+    self.send_command(Command::ContextMenuDismissed { id, menu_id });
     true
   }
 

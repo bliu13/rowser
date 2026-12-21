@@ -139,6 +139,24 @@ is dropped). What the shell does with validated events:
   confirm/prompt → cancelled), so the shell only forgets the record and
   nothing rides back. Message and default value are content-supplied text
   and never ride a log line (only dialog ids do).
+- **Context menu**: `ContextMenuOpened` holds the engine's item list on the
+  tab; unlike a dialog nothing on the page is blocked while it waits, but
+  the user must still see it to answer. Both frontends raise it (iced
+  anchors its panel at the last pointer position the viewport widget
+  reported in window coordinates — the protocol carries no coordinates, and
+  none are needed: the shell knows where the cursor was when the menu
+  arrived — flipping upward or clamping to keep the panel inside the window;
+  the console shell lists it under `pending <id>` and answers with
+  `menu <id> <action>` or `cancel`) and the
+  answer rides back as `Command::ContextMenuAction` (a selection) or
+  `Command::ContextMenuDismissed` (no selection), validated at every hop.
+  `ContextMenuDismissed` is the engine withdrawing the menu itself — its
+  drop semantics already resolved it — so the shell only forgets the record
+  and nothing rides back. The engine's editing actions (copy/cut/paste/
+  select-all) are filtered out where the menu is announced: this build has
+  no clipboard seam for them to ride. Labels are engine-authored text (page
+  titles and URLs among them) — presented in the menu UI and stdout where
+  the user reads them, never on a log line.
 - **Notification**: `NotificationRequested` is display-only — nothing on
   the page waits for an answer, so the wire carries just bounded title and
   body (Servo's richer fields — tag, actions, icons, sound flags — have no
@@ -149,6 +167,14 @@ is dropped). What the shell does with validated events:
   that newer one), and the console shell streams notices to stdout like
   console text. Title and body are content-supplied text — presented where
   the user reads them, never on a log line.
+- **Status text**: the view's `window.status`/hover text, as bounded
+  content-supplied text (empty means none). The iced shell shows it as a
+  slim status bar under the body; the console shell appends it to the
+  `tabs` listing. Like console output, it rides stdout where the user reads
+  it and never a log line.
+- **Fullscreen**: payload-free state flip. The broker records it per tab;
+  driving the OS window's mode is a later decision (the shell tracks no
+  window id yet), so today both shells only keep the state current.
 - **IME context**: the engine's report of which views hold a focused
   editable element — payload-free, just the focus bit. The broker records
   it per tab; the windowed UI consults it to decide whether to offer the

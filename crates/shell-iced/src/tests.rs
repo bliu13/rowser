@@ -192,6 +192,38 @@ fn valid_events_update_known_tabs() {
   assert!(from_shell.try_recv().is_err());
 }
 
+/// The minor signals land on the tab like any other update: status text
+/// feeds the status bar, and the fullscreen bit is recorded in broker state
+/// (the window-mode transition itself awaits a later decision).
+#[test]
+fn minor_signals_update_known_tabs() {
+  let id = 0;
+  let (mut shell, _from_shell) = shell_with_events(vec![
+    browser_protocol::Event::StatusTextChanged {
+      id,
+      text: "https://hover.example/".into(),
+    },
+    browser_protocol::Event::FullscreenChanged { id, fullscreen: true },
+  ]);
+  shell.pump_events();
+  let tab = shell.state.tab(id).expect("tab");
+  assert_eq!(tab.status_text, "https://hover.example/");
+  assert!(tab.fullscreen);
+
+  // Both signals also carry the rest state back.
+  let (mut shell, _from_shell) = shell_with_events(vec![
+    browser_protocol::Event::StatusTextChanged {
+      id,
+      text: String::new(),
+    },
+    browser_protocol::Event::FullscreenChanged { id, fullscreen: false },
+  ]);
+  shell.pump_events();
+  let tab = shell.state.tab(id).expect("tab");
+  assert!(tab.status_text.is_empty());
+  assert!(!tab.fullscreen);
+}
+
 /// Media session events accumulate into the tab's snapshot: metadata and
 /// playback state arrive as separate events and either can arrive first
 /// (the UI renders the snapshot; the shell only applies validated
@@ -1401,4 +1433,119 @@ fn shutdown_joins_a_live_worker() {
   let mut shell = Shell::new();
   shell.open_tab("https://example.com").expect("navigable URL opens");
   shell.shutdown();
+}
+
+/// A menu content opened is recorded on the tab for the UI to draw; an
+/// event for a view that no longer exists is dropped by validation, and a
+/// menu arriving while another is held replaces it (the engine withdraws
+/// the previous one before a new one arrives).
+#[test]
+fn context_menu_open_is_recorded_on_the_tab() {
+  let (mut shell, _from_shell) = shell_with_events(vec![
+    browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 7,
+      items: vec![browser_protocol::ContextMenuItem::Item {
+        label: "Back".into(),
+        action: browser_protocol::ContextMenuAction::GoBack,
+        enabled: true,
+      }],
+    },
+    // Unknown view: validation refused it before it ever got here.
+    browser_protocol::Event::ContextMenuOpened {
+      id: 9_999,
+      menu_id: 1,
+      items: vec![browser_protocol::ContextMenuItem::Separator],
+    },
+    // A newer menu replaces the held one.
+    browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 8,
+      items: vec![browser_protocol::ContextMenuItem::Separator],
+    },
+  ]);
+  shell.pump_events();
+  let menu = shell.pending_menu(0).expect("menu held");
+  assert_eq!(menu.menu_id, 8);
+  assert!(shell.pending_menu(9_999).is_none());
+}
+
+/// The selection rides the wire as `ContextMenuAction`, the dismissal as
+/// `ContextMenuDismissed`, and only for a menu this shell still holds: a
+/// panel drawn for a withdrawn menu cannot answer a newer one, and an
+/// unknown tab answers nothing.
+#[test]
+fn context_menu_answers_ride_the_wire_only_for_held_menus() {
+  let (mut shell, from_shell) = shell_with_events(vec![browser_protocol::Event::ContextMenuOpened {
+    id: 0,
+    menu_id: 3,
+    items: vec![browser_protocol::ContextMenuItem::Item {
+      label: "Reload".into(),
+      action: browser_protocol::ContextMenuAction::Reload,
+      enabled: true,
+    }],
+  }]);
+  shell.pump_events();
+
+  assert!(shell.resolve_menu(0, 3, browser_protocol::ContextMenuAction::Reload));
+  match from_shell.try_recv().expect("menu command") {
+    Command::ContextMenuAction { id, menu_id, action } => {
+      assert_eq!((id, menu_id), (0, 3));
+      assert_eq!(action, browser_protocol::ContextMenuAction::Reload);
+    }
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // The spent id is stale: nothing held under it, nothing sent.
+  assert!(!shell.resolve_menu(0, 3, browser_protocol::ContextMenuAction::GoBack));
+  assert!(from_shell.try_recv().is_err(), "a stale answer sends nothing");
+
+  // A fresh menu takes the dismissal affordance.
+  let (mut shell, from_shell) = shell_with_events(vec![browser_protocol::Event::ContextMenuOpened {
+    id: 0,
+    menu_id: 4,
+    items: vec![browser_protocol::ContextMenuItem::Separator],
+  }]);
+  shell.pump_events();
+  assert!(shell.dismiss_menu(0, 4));
+  match from_shell.try_recv().expect("menu command") {
+    Command::ContextMenuDismissed { id, menu_id } => assert_eq!((id, menu_id), (0, 4)),
+    other => panic!("unexpected command: {other:?}"),
+  }
+
+  // A mismatched menu id is stale even while a menu is held.
+  let (mut shell, from_shell) = shell_with_events(vec![browser_protocol::Event::ContextMenuOpened {
+    id: 0,
+    menu_id: 5,
+    items: vec![browser_protocol::ContextMenuItem::Separator],
+  }]);
+  shell.pump_events();
+  assert!(!shell.dismiss_menu(0, 99));
+  assert!(from_shell.try_recv().is_err(), "a mismatched id sends nothing");
+
+  // An unknown tab holds nothing to answer.
+  assert!(!shell.resolve_menu(9_999, 1, browser_protocol::ContextMenuAction::GoBack));
+  assert!(!shell.dismiss_menu(9_999, 1));
+  assert!(from_shell.try_recv().is_err(), "an unknown tab sends nothing");
+}
+
+/// The engine's withdrawal forgets the record without touching the wire: its
+/// drop semantics already resolved the menu ("no selection"). A late answer
+/// for the dismissed id is stale.
+#[test]
+fn context_menu_withdrawal_forgets_the_record_without_a_command() {
+  let (mut shell, from_shell) = shell_with_events(vec![
+    browser_protocol::Event::ContextMenuOpened {
+      id: 0,
+      menu_id: 6,
+      items: vec![browser_protocol::ContextMenuItem::Separator],
+    },
+    browser_protocol::Event::ContextMenuDismissed { id: 0, menu_id: 6 },
+  ]);
+  shell.pump_events();
+  assert!(shell.pending_menu(0).is_none());
+  assert!(from_shell.try_recv().is_err(), "a withdrawal carries no answer");
+  // A late answer for the withdrawn id is stale.
+  assert!(!shell.resolve_menu(0, 6, browser_protocol::ContextMenuAction::GoBack));
+  assert!(from_shell.try_recv().is_err());
 }

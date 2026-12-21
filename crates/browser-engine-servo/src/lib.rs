@@ -292,6 +292,8 @@ impl EngineAdapter {
         | Command::SupplyCredentials { .. }
         | Command::CancelAuthentication { .. }
         | Command::DialogDecision { .. }
+        | Command::ContextMenuAction { .. }
+        | Command::ContextMenuDismissed { .. }
         // History steps: the stub keeps no session history, so there is
         // nothing to step through; emitting nothing is exactly right —
         // "no steps" is the broker's default availability. The real adapter
