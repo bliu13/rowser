@@ -20,7 +20,7 @@ url = "2.5"
 # ordinary build ever compiles it; the `proofs` feature pulls it in for
 # `cargo verus verify`. The exact version pairs with the Verus release pinned
 # in .github/workflows/ci.yml — bump the two together.
-vstd = { version = "=0.0.0-2026-12-13-1030", optional = true }
+vstd = { version = "=0.0.0-2026-12-20-0236", optional = true }
 
 [features]
 # Verification-only (ADR-0013): enables src/proofs.rs, which compiles under

@@ -49,14 +49,14 @@ crossbeam-channel = { workspace = true }
 # behind `signal-hook`'s safe iterator because the workspace forbids
 # `unsafe` — raw libc sigaction plumbing is not an option.
 [target.'cfg(unix)'.dependencies]
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 # Test-only process control for the integration suite. The harness spawns
 # the real binary, which re-execs Servo content children; `nix`'s safe
 # `killpg` tears the whole process group down (watchdog timeout, test end,
 # or a termination signal aimed at the test process).
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "0.31", default-features = false, features = ["signal"] }
+nix = { version = "0.32", default-features = false, features = ["signal"] }
 
 [lints]
 workspace = true
